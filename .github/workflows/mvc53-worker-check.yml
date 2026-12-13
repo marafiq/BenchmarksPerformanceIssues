@@ -1,0 +1,618 @@
+name: Check MVC benchmark helper on two Areas and reject invalid views
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-worker-check.yml']
+permissions: {}
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - name: Validate prepared and fresh workers, rendered responses and compile failure
+        shell: python
+        run: |
+          from pathlib import Path
+          source = r'''
+          import io, json, os, platform, shutil, statistics, subprocess, tempfile, time, urllib.request, winreg, zipfile
+          import xml.etree.ElementTree as XML
+          from pathlib import Path
+
+          exe = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/aspnet_compiler.exe'
+          assert exe.is_file()
+          with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full') as key:
+              release = winreg.QueryValueEx(key, 'Release')[0]
+          assert release >= 528040
+          print('Compiler', exe, 'Windows', platform.version(), 'framework release', release, 'logical CPUs', os.cpu_count(), flush=True)
+          root = Path(os.environ['RUNNER_TEMP']) / 'mvc53areas'
+          root.mkdir(exist_ok=True)
+          libs = root / 'libs'
+          libs.mkdir(exist_ok=True)
+          for package,version,tfm in [('microsoft.aspnet.mvc','5.3.0','net45'), ('microsoft.aspnet.webpages','3.3.0','net45'), ('microsoft.aspnet.razor','3.3.0','net45'), ('microsoft.web.infrastructure','1.0.0','net40')]:
+              if (root / "ready").exists():
+                  continue
+              url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg'
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=40) as response:
+                          data = response.read()
+                      break
+                  except OSError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(2)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  names = [n for n in z.namelist() if n.startswith('lib/') and n.count('/') == 2 and n.lower().endswith('.dll')]
+                  files = [n for n in names if n.split('/')[1] == tfm] or names
+                  assert files, package
+                  for name in files:
+                      (libs / Path(name).name).write_bytes(z.read(name))
+                      print(package, version, name)
+
+          viewconfig = """<configuration>
+          <configSections>
+          <sectionGroup name="system.web.webPages.razor" type="System.Web.WebPages.Razor.Configuration.RazorWebSectionGroup, System.Web.WebPages.Razor">
+          <section name="host" type="System.Web.WebPages.Razor.Configuration.HostSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          <section name="pages" type="System.Web.WebPages.Razor.Configuration.RazorPagesSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          </sectionGroup>
+          </configSections>
+          <system.web.webPages.razor>
+          <host factoryType="System.Web.Mvc.MvcWebRazorHostFactory, System.Web.Mvc"/>
+          <pages pageBaseType="System.Web.Mvc.WebViewPage">
+          <namespaces><add namespace="System.Web.Mvc"/><add namespace="System.Web.Mvc.Html"/></namespaces>
+          </pages>
+          </system.web.webPages.razor>
+          </configuration>"""
+
+          def generate(site, folders, count):
+              shutil.copytree(libs, site / 'bin')
+              (site / 'Views').mkdir()
+              (site / 'Views/Web.config').write_text(viewconfig)
+              expected = set()
+              for i in range(count):
+                  rel = f'Views/F{i % folders:02d}/Page{i:03d}.cshtml'
+                  page = site / rel
+                  page.parent.mkdir(exist_ok=True)
+                  expected.add('/' + rel.lower())
+                  rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                  page.write_text('@model System.String\n<h1>Page ' + str(i) + '</h1>\n' + '\n'.join(rows))
+              return expected
+
+          def generate_areas(site):
+              shutil.copytree(libs, site / 'bin')
+              (site / 'Views/Shared').mkdir(parents=True)
+              (site / 'Views/Web.config').write_text(viewconfig)
+              (site / 'Views/Shared/_Layout.cshtml').write_text('<html><body>@RenderBody()</body></html>\n')
+              (site / 'Global.asax').write_text('<%@ Application Inherits="Sample.WebApplication" Language="C#" %>')
+              controllers = ['using System.Web.Mvc;', 'namespace Sample { public class WebApplication : System.Web.HttpApplication { protected void Application_Start() { AreaRegistration.RegisterAllAreas(); } } }']
+              routes = 0
+              for area in range(areas):
+                  a = f'Area{area:02d}'
+                  views = site / 'Areas' / a / 'Views'
+                  (views / 'Shared').mkdir(parents=True)
+                  (views / 'Web.config').write_text(viewconfig)
+                  (views / '_ViewStart.cshtml').write_text('@{ Layout = "~/Views/Shared/_Layout.cshtml"; }\n')
+                  (views / 'Shared/_Summary.cshtml').write_text('@model System.String\n<aside>@Model</aside>\n')
+                  controllers.append('namespace Sample.Areas.' + a + ' {')
+                  controllers.append('public class Registration : AreaRegistration { public override string AreaName { get { return "' + a + '"; } } public override void RegisterArea(AreaRegistrationContext context) {')
+                  actions = []
+                  for c in range(10):
+                      ctrl = f'Section{c:02d}'
+                      folder = views / ctrl
+                      folder.mkdir()
+                      actions.append('public class ' + ctrl + 'Controller : Controller {')
+                      for k in range(10):
+                          page = f'Page{k:02d}'
+                          route = a + '/' + ctrl + '/' + page
+                          controllers.append('context.MapRoute("' + route.replace('/','_') + '", "' + route + '", new { controller="' + ctrl + '", action="' + page + '" }, new string[] { "Sample.Areas.' + a + '" });')
+                          actions.append('public ActionResult ' + page + '() { return View("' + page + '", (object)"Sample"); }')
+                          rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                          (folder / (page + '.cshtml')).write_text('@model System.String\n<h1>' + route + '</h1>\n@Html.Partial("_Summary", (object)Model)\n' + '\n'.join(rows))
+                          routes += 1
+                      actions.append('}')
+                  controllers.append('} }')
+                  controllers.extend(actions)
+                  controllers.append('}')
+              source = root / 'Application.cs'
+              source.write_text('\n'.join(controllers))
+              assert routes == 100*areas
+              csc = exe.with_name('csc.exe')
+              dll = site / 'bin' / 'Sample.dll'
+              refs = ['-r:' + str(x) for x in libs.glob('*.dll')]
+              subprocess.run([str(csc), '-nologo', '-target:library','-optimize+', '-out:'+str(dll), '-r:System.Web.dll', *refs, str(source)], check=True)
+              check = root / 'Check.cs'
+              check.write_text("""using System;
+          using System.Linq;
+          using System.Web.Mvc;
+          using System.Web.Routing;
+          class Check {
+              static int Main() {
+                  var routes = new RouteCollection();
+                  foreach (var t in typeof(Sample.WebApplication).Assembly.GetTypes().Where(x => typeof(AreaRegistration).IsAssignableFrom(x))) {
+                      var area = (AreaRegistration)Activator.CreateInstance(t);
+                      area.RegisterArea(new AreaRegistrationContext(area.AreaName, routes));
+                  }
+                  var distinct = routes.OfType<Route>().Select(x => x.Url).Distinct().Count();
+                  Console.WriteLine("Registered routes: " + routes.Count + " distinct URLs: " + distinct);
+                  return distinct == 5000 && routes.Count == 5000 ? 0 : 1;
+              }
+          }""")
+              check.write_text(check.read_text().replace('5000',str(100*areas)))
+              checker = site / 'bin' / 'Check.exe'
+              subprocess.run([str(csc), '-nologo', '-target:exe','-out:'+str(checker), '-r:System.Web.dll','-r:'+str(dll),*refs,str(check)], check=True)
+              subprocess.run([str(checker)], check=True)
+              checker.unlink()
+              expected = {'/' + v.relative_to(site).as_posix().lower() for v in site.rglob('*.cshtml')}
+              assert len(expected) == 102*areas+1
+              print('AREAS',areas,'controllers',areas*10,'routes',routes,'views',len(expected),'directories',len({v.parent for v in site.rglob('*.cshtml')}),flush=True)
+              return expected
+
+
+          import sys, hashlib
+          from concurrent.futures import ThreadPoolExecutor
+          clock = time.perf_counter
+          site = root / 'app'
+          config = '<configuration><system.web><compilation debug="false" targetFramework="4.8"/><httpRuntime targetFramework="4.8"/></system.web></configuration>'
+          probe = root / 'Probe.exe'
+
+          def make_probe():
+              host = root/'ProbeHost.cs'
+              host.write_text("""
+          using System;
+          using System.IO;
+          using System.Web.Compilation;
+          public sealed class ProbeHost : MarshalByRefObject {
+              private sealed class Request : System.Web.Hosting.SimpleWorkerRequest {
+                  public readonly System.Threading.ManualResetEvent Done = new System.Threading.ManualResetEvent(false);
+                  public Request(string url,TextWriter writer) : base(url,"",writer) {}
+                  public override void EndOfRequest() {
+                      base.EndOfRequest();
+                      Done.Set();
+                  }
+              }
+              public string Render(string url) {
+                  using (var w = new StringWriter()) {
+                      var req = new Request(url,w);
+                      System.Web.HttpRuntime.ProcessRequest(req);
+                      if (!req.Done.WaitOne(30000)) throw new Exception("Request timeout " + url);
+                      req.Done.Dispose();
+                      return w.ToString();
+                  }
+              }
+              public int CompareAll(int count, string output) {
+                  int n = 0;
+                  using (var sha = System.Security.Cryptography.SHA256.Create())
+                  using (var file = new StreamWriter(output,false)) {
+                      for (int a=0; a<count; a++) for (int c=0; c<10; c++) for (int p=0;p<10;p++) {
+                          string url = String.Format("Area{0:00}/Section{1:00}/Page{2:00}",a,c,p);
+                          string html = Render(url);
+                          if (!html.Contains("<h1>"+url+"</h1>") || !html.Contains("<html><body>") ||
+                              !html.Contains("<aside>Sample</aside>") ||
+                              !html.Contains(url=="Area01/Section02/Page07" ? "<label>Field C</label>" : "<label>Field 0</label>"))
+                              throw new Exception("Render mismatch " + url);
+                          file.WriteLine(url+" "+Convert.ToBase64String(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(html))));
+                          n++;
+                          if (n%500==0) Console.WriteLine("Rendered " + n);
+                      }
+                  }
+                  return n;
+              }
+              public int Check(string catalog) {
+                  int n = 0;
+                  foreach (var entry in File.ReadAllLines(catalog)) {
+                      var item = entry.Split('|');
+                      var t = BuildManager.GetCompiledType("~" + item[0]);
+                      if (t == null || t.FullName != item[1] || !String.Equals(t.Assembly.GetName().Name, item[2], StringComparison.OrdinalIgnoreCase))
+                          throw new Exception("Mapping mismatch at " + item[0]);
+                      n++;
+                  }
+                  return n;
+              }
+          }""")
+              runner = root / 'Probe.cs'
+              runner.write_text("""
+          using System;
+          using System.IO;
+          using System.Web.Hosting;
+          class Probe {
+              static int Main(string[] args) {
+                  var host = (ProbeHost)ApplicationHost.CreateApplicationHost(
+                      typeof(ProbeHost), "/", Path.GetFullPath(args[0]) + Path.DirectorySeparatorChar);
+                  if (args[1]=="all") {
+                      int count = Int32.Parse(args[2]);
+                      return host.CompareAll(count,args[3])==count*100 ? 0 : 1;
+                  }
+                  int n = host.Check(args[1]);
+                  Console.WriteLine("System.Web resolved " + n + " types");
+                  for (int i = 4; i < args.Length; i++) {
+                      string html = host.Render(args[i]);
+                      Console.WriteLine("Render " + args[i] + " " + html.Length + " chars");
+                      File.WriteAllText(args[3] + i + ".html",html);
+                  }
+                  return n == Int32.Parse(args[2]) ? 0 : 1;
+              }
+          }""")
+              csc = exe.with_name('csc.exe')
+              probelib = root / 'ProbeHost.dll'
+              subprocess.run([str(csc),'-nologo','-target:library','-r:System.Web.dll','-out:'+str(probelib),str(host)],check=True)
+              subprocess.run([str(csc),'-nologo','-platform:x64','-r:System.Web.dll','-r:'+str(probelib),'-out:'+str(probe),str(runner)],check=True)
+              shutil.copy2(probelib,site/'bin/ProbeHost.dll')
+              for dep in libs.glob('*.dll'):
+                  shutil.copy2(dep,root/dep.name)
+
+          def native(src,dest,clean=True):
+              start = clock()
+              r = subprocess.run([str(exe),'-nologo',*(['-c'] if clean else []),'-v','/','-p',str(src),str(dest)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',timeout=650)
+              if r.returncode:
+                  print(r.stdout[:3500], flush=True)
+                  r.check_returncode()
+              return clock()-start
+
+          def move_unique(f,folder):
+              target = folder / f.name
+              assert not target.exists(), target
+              f.rename(target)
+
+          def verify(out,expected,tag):
+              assert XML.parse(out/'PrecompiledApp.config').getroot().get('updatable') == 'false'
+              mappings, dlls, rows = {}, set(), []
+              for f in (out/'bin').glob('*.compiled'):
+                  m = XML.parse(f).getroot().attrib
+                  name = m.get('virtualPath','').lower()
+                  if name.endswith('.cshtml'):
+                      assert name not in mappings
+                      mappings[name] = m['type']
+                      dlls.add(m['assembly'].lower())
+                      rows.append('|'.join([m['virtualPath'],m['type'],m['assembly']]))
+              assert mappings.keys() == expected, list(expected-mappings.keys())[:5]
+              assert dlls == {f.stem.lower() for f in (out/'bin').glob('App_Web_*.dll')}
+              reference = root/'types.json'
+              if not reference.exists():
+                  reference.write_text(json.dumps(mappings))
+              assert mappings == json.loads(reference.read_text())
+              catalog = root/'catalog.txt'
+              catalog.write_text('\n'.join(rows),encoding='utf-8')
+              subprocess.run([str(probe),str(out),str(catalog),str(len(expected)),str(root/tag),*routes],check=True,timeout=110)
+              return len(dlls)
+
+
+          areas = 2
+          routes = ['Area01/Section02/Page07','Area01/Section02/Page08','Area00/Section02/Page07',f'Area{areas-1:02d}/Section09/Page09']
+          directory = 'Areas/Area01/Views/Section02'
+          file = directory+'/Page07.cshtml'
+          edited = site/file
+          base = root/'original'
+          ready = root/'ready'
+
+          def rendercheck(tag,marker):
+              for i,route in enumerate(routes,4):
+                  html = (root/(tag+str(i)+'.html')).read_text(encoding='utf-8')
+                  assert '<html><body>' in html and '<h1>'+route+'</h1>' in html and '<aside>Sample</aside>' in html, html[:1600]+html[-1400:]
+                  assert html.count('class="row"')==72
+                  assert '<label>Field '+(marker if i==4 else '0')+'</label>' in html
+                  if tag != 'seed':
+                      before = (root/('seed'+str(i)+'.html')).read_bytes()
+                      assert (root/(tag+str(i)+'.html')).read_bytes()==(before.replace(b'Field 0',b'Field '+marker.encode()) if i==4 else before)
+              print('PASS',tag,'layout, partial, edited page, sibling and other areas',flush=True)
+
+
+          import sys
+          areas = 2
+          expected = generate_areas(site)
+          make_probe()
+          (site/'Web.config').write_text(config)
+          (root/'Prepare.cs').write_text(r"""using System;
+          using System.IO;
+          using System.Web.Compilation;
+
+          internal static class Prepare
+          {
+              private static int Main(string[] arguments)
+              {
+                  try
+                  {
+                      if (arguments.Length != 3 || Directory.Exists(arguments[2]))
+                          return 2;
+
+                      using (var site = new ClientBuildManager(arguments[0], arguments[1], arguments[2]))
+                      {
+                          site.CompileApplicationDependencies();
+                          Console.Out.WriteLine("WAITING");
+                          Console.Out.Flush();
+                          if (Console.ReadLine() != "PRECOMPILE")
+                              return 3;
+
+                          site.PrecompileApplication();
+                      }
+                      return 0;
+                  }
+                  catch (Exception error)
+                  {
+                      Console.Error.WriteLine(error);
+                      return 1;
+                  }
+              }
+          }
+          """)
+          (root/'comparison.py').write_text(r"""import argparse
+          import concurrent.futures
+          import hashlib
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import shutil
+          import stat
+          import subprocess
+          import time
+          import xml.etree.ElementTree as ET
+
+          clock = time.perf_counter
+
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def walk(root):
+              def failed(err):
+                  raise err
+              for parent, dirs, names in os.walk(root, onerror=failed):
+                  for name in dirs + names:
+                      file = Path(parent, name)
+                      info = file.lstat()
+                      require(not stat.S_ISLNK(info.st_mode) and
+                              not getattr(info, "st_file_attributes", 0) & 1024, "Linked inputs are unsupported")
+                      if stat.S_ISREG(info.st_mode):
+                          yield file
+
+
+          def fingerprint(root):
+              return {f.relative_to(root).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()
+                      for f in walk(root)}
+
+
+          def select(before, after):
+              require(before.keys() == after.keys(), "File added, removed or renamed. Use a clean build.")
+              edits = [PurePosixPath(n) for n in before if before[n] != after[n]]
+              require(len(edits) == 1, "Exactly one edited view required.")
+              item = edits[0]
+              p = item.parts
+              require(len(p) == 5 and p[0].lower() == 'areas' and p[2].lower() == 'views'
+                      and p[3].lower() not in {'shared', 'editortemplates', 'displaytemplates'}
+                      and item.suffix.lower() == '.cshtml' and not item.name.startswith('_'),
+                      "Expected one ordinary controller view in an Area.")
+              return item
+
+
+          def invoke(exe, source, output, virtual):
+              require(not output.exists(), "Output must be fresh.")
+              start = clock()
+              result = subprocess.run([str(exe), '-nologo', '-c', '-v', virtual,
+                                       '-p', str(source), str(output)], timeout=3600,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              elapsed = clock() - start
+              if result.returncode:
+                  (output.parent / (output.name + '.compiler.log')).write_bytes(result.stdout)
+                  raise RuntimeError(f"Compilation failed for {output.name}. Inspect the local compiler log.")
+              marker = ET.parse(output / 'PrecompiledApp.config').getroot()
+              require(marker.get('updatable') == 'false', 'Expected non-updatable precompilation.')
+              return elapsed
+
+
+          def read_maps(out):
+              table, other = {}, set()
+              for meta in (out / 'bin').glob('*.compiled'):
+                  a = ET.parse(meta).getroot().attrib
+                  key = a.get('virtualPath', '').replace(chr(92), '/').lower()
+                  dll = a.get('assembly', '') + '.dll'
+                  if not key.endswith('.cshtml'):
+                      other.add(dll.lower())
+                      continue
+                  require(key not in table, "Duplicate virtual path.")
+                  require(dll.lower().startswith('app_web_') and Path(dll).name == dll
+                          and (out / 'bin' / dll).is_file(), "Expected unmerged view DLL.")
+                  table[key] = (a['type'], meta.name, dll)
+              require(table and not other.intersection(v[2].lower() for v in table.values()),
+                      "Missing view mappings or a DLL shared with non-Razor code.")
+              return table
+
+
+          def types(table):
+              return {k: v[0] for k, v in table.items()}
+
+
+          def group(table, folder, virtual):
+              prefix = virtual.rstrip('/').lower() + '/' + folder.as_posix().lower() + '/'
+              selected = {k: v for k, v in table.items() if k.startswith(prefix)}
+              require(selected, "Folder missing from the precompiled site.")
+              owned = {v[2].lower() for v in selected.values()}
+              require(not any(v[2].lower() in owned for k, v in table.items() if k not in selected),
+                      "View assembly spans multiple folders.")
+              return selected
+
+
+          def files(table):
+              return {name for v in table.values() for name in v[1:]}
+
+
+          def copy_dependencies(source, folder, destination, compiled):
+              shutil.copytree(source / 'bin', destination / 'bin')
+              for dll in (compiled / 'bin').glob('App_global.asax*.dll'):
+                  require(not (destination / 'bin' / dll.name).exists(), "Global assembly collision.")
+                  shutil.copy2(dll, destination / 'bin' / dll.name)
+              for parent in folder.parents:
+                  config = source / parent / 'Web.config'
+                  if config.is_file():
+                      (destination / parent).mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(config, destination / parent / config.name)
+
+
+          def copy_views(source, folder, destination):
+              require(all(f.is_file() and (f.suffix.lower() == '.cshtml' or f.name.lower() == 'web.config')
+                          for f in (source / folder).iterdir()), "Use a leaf folder containing Razor views only.")
+              shutil.copytree(source / folder, destination / folder)
+
+
+          def prepare_tool(exe, work):
+              tool = work / 'Prepare.exe'
+              source = Path(__file__).with_name('Prepare.cs')
+              subprocess.run([str(exe.with_name('csc.exe')), '-nologo', '-platform:x64',
+                              '-r:System.Web.dll', '-out:' + str(tool), str(source)], check=True, timeout=90)
+              return tool
+
+
+          def start_worker(tool, app, compiled, subset, delta, virtual, folder, log):
+              copy_dependencies(app, folder, subset, compiled)
+              process = subprocess.Popen([str(tool), virtual, str(subset), str(delta)],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
+              try:
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=1) as reader:
+                      try:
+                          line = reader.submit(process.stdout.readline).result(timeout=90)
+                      except concurrent.futures.TimeoutError:
+                          process.kill()
+                          raise
+                  require(line.strip() == 'WAITING', 'Worker startup failed. Inspect worker.log.')
+                  return process
+              except BaseException:
+                  process.kill()
+                  process.wait()
+                  raise
+
+
+          def finish_worker(worker, delta):
+              start = clock()
+              worker.communicate('PRECOMPILE' + chr(10), timeout=600)
+              elapsed = clock()-start
+              require(worker.returncode == 0, 'Compilation failed. Inspect worker.log.')
+              require(ET.parse(delta / 'PrecompiledApp.config').getroot().get('updatable') == 'false',
+                      'Expected non-updatable precompilation.')
+              return elapsed
+
+
+          def patch(out, delta, old, new):
+              require(types(old) == types(new), 'View paths or CLR types changed.')
+              old_files, new_files = files(old), files(new)
+              for name in new_files - old_files:
+                  require(not (out / 'bin' / name).exists(), "Output file collision.")
+              for name in old_files:
+                  (out / 'bin' / name).unlink()
+              for name in new_files:
+                  (delta / 'bin' / name).rename(out / 'bin' / name)
+
+
+          def compare(source, work, item, replacement, exe, virtual, verify=None, prepare=False):
+              require(not work.exists() and source != work and source not in work.parents,
+                      "Use a new working folder outside the staged app.")
+              require((source / 'bin').is_dir() and (source / 'Web.config').is_file()
+                      and not (source / 'PrecompiledApp.config').exists(), "Expected a staged, uncompiled web application.")
+              require(not any((source / n).exists() for n in ('App_Code', 'App_GlobalResources', 'App_WebReferences')),
+                      "Shared dynamic compilation inputs require the full build.")
+              require(not item.is_absolute() and '..' not in item.parts and ':' not in str(item),
+                      "Use an app-relative view path.")
+              require(select({item.as_posix(): 'x'}, {item.as_posix(): 'y'}) == item, 'Bad view path.')
+              before = fingerprint(source)
+              require(item.as_posix() in before, 'Use the exact case and name of an existing view.')
+              changed = replacement.read_bytes()
+              require(hashlib.sha256(changed).hexdigest() != before[item.as_posix()], 'View content is identical.')
+              work.mkdir(parents=True)
+              app, candidate, clean = work / 'source', work / 'candidate', work / 'clean'
+              shutil.copytree(source, app)
+              require(fingerprint(app) == before, 'Source changed during setup.')
+              seed = invoke(exe, app, candidate, virtual)
+              original = read_maps(candidate)
+              expected = {virtual.rstrip('/').lower() + '/' + k.lower() for k in before
+                          if k.lower().endswith('.cshtml')}
+              require(original.keys() == expected, 'Seed mappings do not cover every view exactly once.')
+              old = group(original, item.parent, virtual)
+              staged, delta = work / 'subset', work / 'delta'
+              prep = 0.0
+              worker = None
+              with (work / 'worker.log').open('wb') as log:
+                  try:
+                      if prepare:
+                          tool = prepare_tool(exe, work)
+                          prior = clock()
+                          worker = start_worker(tool, app, candidate, staged, delta, virtual, item.parent, log)
+                          prep = clock() - prior
+                      target = app / item
+                      target.chmod(target.stat().st_mode | stat.S_IWRITE)
+                      target.write_bytes(changed)
+                      start = clock()
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                          scan = pool.submit(fingerprint, app)
+                          if not prepare:
+                              copy_dependencies(app, item.parent, staged, candidate)
+                          copy_views(app, item.parent, staged)
+                          native = finish_worker(worker, delta) if prepare else invoke(exe, staged, delta, virtual)
+                          after = scan.result()
+                      require(select(before, after) == item, 'Unexpected change.')
+                      new = read_maps(delta)
+                      patch(candidate, delta, old, new)
+                      edit = clock() - start
+                  finally:
+                      if worker and worker.poll() is None:
+                          worker.kill()
+                          worker.wait()
+              updated = read_maps(candidate)
+              require(types(updated) == types(original), "Output map changed.")
+              require(fingerprint(app) == after, 'Input changed during edit processing.')
+              checked_edit = clock() - start
+              start = clock()
+              standard = invoke(exe, app, clean, virtual)
+              clean_time = clock() - start
+              fresh = read_maps(clean)
+              require(types(fresh) == types(updated), 'Candidate and clean type maps differ.')
+              require(fingerprint(app) == after, 'Input changed during clean build.')
+              checked_clean = clock() - start
+              if verify:
+                  subprocess.run([str(verify), str(clean), str(candidate)], check=True, timeout=3600)
+              result = dict(seed_seconds=seed, clean_seconds=clean_time, edit_seconds=edit,
+                            clean_compiler_seconds=standard, edit_compiler_seconds=native,
+                            prepare_seconds=prep, edit_including_prep_seconds=prep+edit,
+                            ratio_after_edit=clean_time/edit, ratio_including_prep=clean_time/(prep+edit),
+                            clean_with_map_checks_seconds=checked_clean,
+                            edit_with_map_checks_seconds=checked_edit, views=len(fresh), rebuilt=len(new),
+                            external_check='passed' if verify else 'not run')
+              (work / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+              return result
+
+
+          """)
+          sys.path.insert(0,str(root))
+          import comparison as cmp
+          from pathlib import PurePosixPath
+          replacement = root/'changed.cshtml'
+          replacement.write_bytes(edited.read_bytes().replace(b'Field 0',b'Field C'))
+          item = PurePosixPath(file)
+          for mode in ['cold','prepared','invalid']:
+              work = root/mode
+              if mode=='invalid':
+                  replacement.write_text('@model System.String\n<p>@Model.ThisDoesNotExist</p>')
+              try:
+                  result = cmp.compare(site,work,item,replacement,exe,'/',prepare=mode!='cold')
+              except ValueError as error:
+                  if mode!='invalid' or 'Compilation failed' not in str(error):
+                      raise
+                  log = (work/'worker.log').read_text(errors='replace')
+                  assert 'ThisDoesNotExist' in log or 'CS1061' in log, log[:1000]
+                  assert not (work/'result.json').exists()
+                  print('PASS invalid model member rejected and no success marker produced',flush=True)
+                  continue
+              assert mode!='invalid'
+              print('RESULT',mode,result,flush=True)
+              assert result['views']==205 and result['rebuilt']==10
+              for name in ['candidate','clean']:
+                  label = mode+name
+                  verify(work/name,expected,label)
+                  for j,url in enumerate(routes,4):
+                      html = (root/(label+str(j)+'.html')).read_text(encoding='utf8')
+                      assert '<h1>'+url+'</h1>' in html and '<html><body>' in html and '<aside>Sample</aside>' in html
+                      assert ('<label>Field C</label>' in html)==(j==4)
+              for j in range(4,8):
+                  assert (root/(mode+'candidate'+str(j)+'.html')).read_bytes()==(root/(mode+'clean'+str(j)+'.html')).read_bytes()
+              print('PASS',mode,'resolved 205 types, rebuilt 10 views, matched MVC responses',flush=True)
+          '''
+          Path('measure.py').write_text(source, encoding='utf-8')
+          exec(compile(source,'measure.py','exec'))

@@ -1,0 +1,236 @@
+From 8efa64010db6ea50eb9cca89670558ba2a158e70 Mon Sep 17 00:00:00 2001
+From: Clean MVC benchmark <benchmark@localhost>
+Date: Sat, 12 Dec 2026 23:41:48 -0500
+Subject: [PATCH] Add opt-in x64 clean MVC precompilation with balanced intact
+ view directories
+
+---
+ aspnet_compiler/ParallelBuild.cs   | 126 +++++++++++++++++++++++++++++
+ aspnet_compiler/Release.csproj     |  29 +++++++
+ aspnet_compiler/aspnet_compiler.cs |  16 +++-
+ 3 files changed, 169 insertions(+), 2 deletions(-)
+ create mode 100644 aspnet_compiler/ParallelBuild.cs
+ create mode 100644 aspnet_compiler/Release.csproj
+
+diff --git a/aspnet_compiler/ParallelBuild.cs b/aspnet_compiler/ParallelBuild.cs
+new file mode 100644
+index 0000000..0385fd7
+--- /dev/null
++++ b/aspnet_compiler/ParallelBuild.cs
+@@ -0,0 +1,126 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Reflection;
++using System.Threading.Tasks;
++using System.Xml.Linq;
++
++namespace System.Web.Compilation {
++    partial class Precompiler {
++        private sealed class Job {
++            internal string Input;
++            internal string Output;
++            internal long Bytes;
++            internal List<string> Views = new List<string>();
++        }
++        private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
++
++        private static void Require(bool condition, string reason) {
++            if (!condition) throw new InvalidOperationException(reason);
++        }
++
++        private static IEnumerable<string> Files(string directory) {
++            foreach (string path in Directory.EnumerateFileSystemEntries(directory)) {
++                FileAttributes attributes = File.GetAttributes(path);
++                Require((attributes & FileAttributes.ReparsePoint) == 0, "Linked paths require a serial build.");
++                if ((attributes & FileAttributes.Directory) == 0)
++                    yield return path;
++                else
++                    foreach (string child in Files(path)) yield return child;
++            }
++        }
++
++        private static void Copy(string src, string dest, string relative) {
++            string target = Path.Combine(dest, relative);
++            Directory.CreateDirectory(Path.GetDirectoryName(target));
++            File.Copy(Path.Combine(src, relative), target, false);
++        }
++
++        private static int ParallelBuild() {
++            Require(_precompilationFlags == PrecompilationFlags.Clean && _targetPhysicalDir != null &&
++                _sourcePhysicalDir != null && _sourceVirtualDir == "/" && _keyFile == null &&
++                _keyContainer == null && _excludedVirtualPaths.Count == 0,
++                "Parallel mode accepts only -c -v / -p <staged-site> <fresh-output>.");
++            string source = _sourcePhysicalDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
++            string output = _targetPhysicalDir.TrimEnd(Path.DirectorySeparatorChar);
++            Require(!File.Exists(output) && !Directory.Exists(output) && !output.StartsWith(source, StringComparison.OrdinalIgnoreCase),
++                "Use a new destination outside the source.");
++            string[] special = { "App_Code", "App_GlobalResources", "App_WebReferences", "App_Themes" };
++            Require(!special.Any(x => Directory.Exists(Path.Combine(source, x))) &&
++                !File.Exists(Path.Combine(source,"PrecompiledApp.config")), "Expected a compiled MVC application with ordinary Razor content.");
++            string[] paths = Files(source).Select(f => f.Substring(source.Length)).ToArray();
++            string[] mixed = { ".aspx", ".ascx", ".ashx", ".asmx", ".master", ".vbhtml", ".resx", ".compiled", ".svc" };
++            Require(!paths.Any(f => mixed.Contains(Path.GetExtension(f), Names)), "Mixed build providers require a serial build.");
++            var folders = paths.Where(f => Names.Equals(Path.GetExtension(f), ".cshtml"))
++                .GroupBy(f => Path.GetDirectoryName(f), Names)
++                .Select(g => new { Path = g.Key, Files = g.ToArray(), Size = g.Sum(f => new FileInfo(System.IO.Path.Combine(source,f)).Length) })
++                .OrderByDescending(g => g.Size).ThenBy(g => g.Path, Names).ToArray();
++            Require(folders.Length > 0, "No Razor views found.");
++            string temp = Path.Combine(Path.GetDirectoryName(output), "m" + Guid.NewGuid().ToString("N").Substring(0,12));
++            Directory.CreateDirectory(temp);
++            try {
++                int n = Math.Min(_jobs, folders.Length);
++                Job[] jobs = Enumerable.Range(0,n).Select(i => new Job {
++                    Input=Path.Combine(temp, "i" + i), Output=Path.Combine(temp,"o" + i)
++                }).ToArray();
++                foreach (var folder in folders) {
++                    Job job = jobs.OrderBy(j => j.Bytes).ThenBy(j => j.Views.Count).First();
++                    job.Views.AddRange(folder.Files);
++                    job.Bytes += folder.Size;
++                }
++                Parallel.For(0,n,new ParallelOptions { MaxDegreeOfParallelism=n }, i => {
++                    var j = jobs[i];
++                    foreach (string f in paths) {
++                        if (Names.Equals(Path.GetExtension(f),".cshtml")) continue;
++                        if (i == 0 || f.StartsWith(@"bin\",StringComparison.OrdinalIgnoreCase) ||
++                            Names.Equals(Path.GetFileName(f),"Web.config") || Names.Equals(f,"Global.asax"))
++                            Copy(source,j.Input,f);
++                    }
++                    foreach (string view in j.Views) Copy(source,j.Input,view);
++                    var sw = Stopwatch.StartNew();
++                    using (var manager = new ClientBuildManager("/", j.Input, j.Output, new ClientBuildManagerParameter {
++                        PrecompilationFlags = PrecompilationFlags.Clean
++                    })) {
++                        manager.PrecompileApplication(new CBMCallback());
++                    }
++                    Console.WriteLine("Worker {0} compiled {1} views in {2} ms", i,j.Views.Count,sw.ElapsedMilliseconds);
++                });
++                string result = jobs[0].Output;
++                foreach (var job in jobs) {
++                    Require((string)XElement.Load(Path.Combine(job.Output,"PrecompiledApp.config")).Attribute("updatable")=="false",
++                        "Expected non-updatable output.");
++                    var expected = new HashSet<string>(job.Views.Select(f => "/" + f.Replace(Path.DirectorySeparatorChar,'/')),Names);
++                    var names = new HashSet<string>(Names);
++                    string bin = Path.Combine(job.Output,"bin");
++                    foreach (string file in Directory.GetFiles(bin,"*.compiled")) {
++                        XElement rule = XElement.Load(file);
++                        string path = (string)rule.Attribute("virtualPath") ?? "";
++                        if (!path.EndsWith(".cshtml",StringComparison.OrdinalIgnoreCase)) continue;
++                        Require(expected.Remove(path), "Duplicate or unexpected view " + path);
++                        string assembly = (string)rule.Attribute("assembly");
++                        Require(!String.IsNullOrEmpty(assembly) && assembly.StartsWith("App_Web_",StringComparison.OrdinalIgnoreCase)
++                            && Path.GetFileName(assembly)==assembly && !String.IsNullOrEmpty((string)rule.Attribute("type")),
++                            "Invalid mapping " + path);
++                        names.Add(assembly + ".dll");
++                        if (job.Output != result) File.Move(file,Path.Combine(result,"bin",Path.GetFileName(file)));
++                    }
++                    Require(expected.Count==0,"Missing compiled views.");
++                    Require(names.SetEquals(Directory.GetFiles(bin,"App_Web_*.dll").Select(f => Path.GetFileName(f))),
++                        "Missing or unreferenced view DLL.");
++                    if (job.Output == result) continue;
++                    foreach (string name in names)
++                        File.Move(Path.Combine(bin,name),Path.Combine(result,"bin",name));
++                    foreach (string view in job.Views)
++                        if (File.Exists(Path.Combine(job.Output,view))) Copy(job.Output,result,view);
++                }
++                Directory.Move(result,output);
++                return 0;
++            }
++            finally {
++                Directory.Delete(temp,true);
++            }
++        }
++    }
++}
+diff --git a/aspnet_compiler/Release.csproj b/aspnet_compiler/Release.csproj
+new file mode 100644
+index 0000000..03b3beb
+--- /dev/null
++++ b/aspnet_compiler/Release.csproj
+@@ -0,0 +1,29 @@
++<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
++  <PropertyGroup>
++    <AssemblyName>MvcCleanCompiler</AssemblyName>
++    <RootNamespace>System.Web.Compilation</RootNamespace>
++    <OutputType>Exe</OutputType>
++    <Configuration>Release</Configuration>
++    <PlatformTarget>x64</PlatformTarget>
++    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
++    <Optimize>true</Optimize>
++    <DebugType>none</DebugType>
++    <Deterministic>true</Deterministic>
++    <OutputPath>bin\Release\</OutputPath>
++  </PropertyGroup>
++  <ItemGroup>
++    <Reference Include="System" />
++    <Reference Include="System.Core" />
++    <Reference Include="System.Configuration" />
++    <Reference Include="System.Xml" />
++    <Reference Include="System.Xml.Linq" />
++    <Reference Include="System.Web" />
++    <Compile Include="aspnet_compiler.cs" />
++    <Compile Include="ParallelBuild.cs" />
++    <Compile Include="DataAnnotationsResources.Designer.cs" />
++    <EmbeddedResource Include="CompilerResources.resx">
++      <LogicalName>System.Web.Compilation.CompilerResources.resources</LogicalName>
++    </EmbeddedResource>
++  </ItemGroup>
++  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
++</Project>
+diff --git a/aspnet_compiler/aspnet_compiler.cs b/aspnet_compiler/aspnet_compiler.cs
+index 511be9d..6a540a1 100755
+--- a/aspnet_compiler/aspnet_compiler.cs
++++ b/aspnet_compiler/aspnet_compiler.cs
+@@ -8,7 +8,8 @@ namespace System.Web.Compilation {
+     using System.Reflection;
+     using System.Threading;
+ 
+-    class Precompiler {
++    partial class Precompiler {
++        static int _jobs = 1;
+ 
+         static ClientBuildManager _client;
+         static string _sourcePhysicalDir;
+@@ -46,7 +47,7 @@ namespace System.Web.Compilation {
+             }
+ 
+             if (!nologo) {
+-                Console.WriteLine(String.Format(CultureInfo.CurrentCulture, CompilerResources.brand_text, ThisAssembly.InformationalVersion));
++                Console.WriteLine(String.Format(CultureInfo.CurrentCulture, CompilerResources.brand_text, "4.8 x64 clean-build experiment"));
+                 Console.WriteLine(CompilerResources.header_text);
+                 Console.WriteLine(CompilerResources.copyright);
+                 Console.WriteLine();
+@@ -72,6 +73,9 @@ namespace System.Web.Compilation {
+                 parameter.StrongNameKeyContainer = _keyContainer;
+                 parameter.ExcludedVirtualPaths.AddRange(_excludedVirtualPaths);
+ 
++                if (_jobs > 1)
++                    return ParallelBuild();
++
+                 _client = new ClientBuildManager(_sourceVirtualDir, _sourcePhysicalDir,
+                     _targetPhysicalDir, parameter);
+ 
+@@ -138,6 +142,7 @@ namespace System.Web.Compilation {
+             DisplaySwitchWithHelp("-f", CompilerResources.f_help);
+             DisplaySwitchWithHelp("-d", CompilerResources.d_help);
+             DisplaySwitchWithHelp("targetDir", CompilerResources.targetDir_help);
++            DisplaySwitchWithHelp("-jobs", "Clean MVC build workers. The default is one.");
+             DisplaySwitchWithHelp("-c", CompilerResources.c_help);
+             DisplaySwitchWithHelp("-x", CompilerResources.x_help);
+             DisplaySwitchWithHelp("-keyfile", CompilerResources.keyfile_help);
+@@ -296,6 +301,13 @@ namespace System.Web.Compilation {
+                         _precompilationFlags |= PrecompilationFlags.ForceDebug;
+                         break;
+ 
++                    case "jobs":
++                        if (!Int32.TryParse(GetNextArgument(args, ref i), out _jobs) || _jobs < 1 || _jobs > 16) {
++                            DumpError("1101", "Expected -jobs 1 through 16.");
++                            return false;
++                        }
++                        break;
++
+                     case "c":
+                         _precompilationFlags |= PrecompilationFlags.Clean;
+                         break;

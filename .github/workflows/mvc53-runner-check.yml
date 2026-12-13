@@ -1,0 +1,28 @@
+name: Check the standalone synthetic MVC runner on Windows
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-runner-check.yml']
+permissions: {}
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Verify the pinned file and both orders on the small fixture
+        shell: python
+        run: |
+          from pathlib import Path
+          source = r'''
+          import hashlib, subprocess, sys, urllib.request
+          from pathlib import Path
+          url = 'https://raw.githubusercontent.com/marafiq/BenchmarksPerformanceIssues/0995ba25e2c433af7cced755e4e9eed952a8f770/benchmarks/mvc53/clean_mvc53.py'
+          with urllib.request.urlopen(url,timeout=45) as r:
+              data = r.read()
+          if hashlib.sha256(data).hexdigest() != '0280e0249c956d2f093e6d1bd5b4987d78762b908d46430e8ee2e300325a0cd2':
+              raise RuntimeError("Unexpected script")
+          Path('clean_mvc53.py').write_bytes(data)
+          subprocess.run([sys.executable,'clean_mvc53.py','--quick'],check=True)
+          '''
+          Path('measure.py').write_text(source, encoding='utf-8')
+          exec(compile(source,'measure.py','exec'))

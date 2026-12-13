@@ -1,5 +1,41 @@
 # Windows clean-build results
 
+**The deployment ZIP was ready in 3.242 seconds, down from 73.123 seconds on the same runner.** The speedup was **22.55×**. The 100× goal required 0.731 seconds. The candidate reached the end of the application rebuild and dependency checks at 2.037 seconds. Completing the generated assembly and closing the ZIP took another 1.205 seconds. Removing that entire remaining interval would still miss the target.
+
+[Windows run and logs](https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49080780062/job/150975089069) · [Measured source](https://github.com/marafiq/BenchmarksPerformanceIssues/tree/15ec978a1f352462d053bbc6bcaaf59805a5d258/benchmarks/mvc53/net10) · [Timing records](results-pipeline.json)
+
+The synthetic site has 52 areas, 5,200 registered routes and 10,573 Razor files. The .NET 10 candidate ran first. The control used the same four-worker compiler with shared writes and the SDK IL merger as the previous comparison. Both ran on a single Windows Server 2022 runner with four logical CPUs, .NET Framework release 533509, target framework 4.8, MVC 5.3 and Web Pages 3.3. The build tool used .NET SDK 10.0.405. This is one paired observation.
+
+| Elapsed time from clean start | Control | Candidate |
+| --- | ---: | ---: |
+| Application rebuild and dependency checks complete | 4.764 s | 2.037 s |
+| **Deployment ZIP ready** | **73.123 s** | **3.242 s** |
+| After archive checks and SHA-256 | 73.130 s | 4.930 s |
+| After extraction and inspection | 86.974 s | 20.119 s |
+| After System.Web resolution and HTTP verification | 123.196 s | 61.403 s |
+
+Both clocks start before staging and compilation. Both include a fresh Release MSBuild rebuild with compiler sharing disabled, all Razor processing, combining the views into one assembly and compressing the complete deployment ZIP. Tool installation, fixture generation and a two-page smoke test precede both builds. Cross-build comparisons and deliberate fault injection follow both builds.
+
+## Where the time went
+
+The control staged the site and rebuilt the application, spent 43.306 seconds compiling views into 66 groups, 3.976 seconds checking and reading mappings for the merge adapter, 14.418 seconds combining assemblies and 6.659 seconds creating the ZIP. The SDK merger itself was a 32-bit process and took 13.727 seconds inside the merge interval. The 3.976 seconds include pre-merge checks that also populate the adapter's mapping cache. Even subtracting that entire interval from the control gives a ratio of 21.33×. That ratio is a sensitivity calculation.
+
+The candidate read the immutable source directly during the MSBuild rebuild. In the compiler process, scanning took 0.148 seconds, Razor processing 0.607 and combining and preparing inputs 0.477. The compiler then waited 0.730 seconds for the freshly built application. Reference binding setup took 0.015 seconds, Roslyn emission took 0.734, checked forwarder generation took 0.380 and final publication took 0.054. Packaging the other content took 0.800 seconds concurrently with compilation. These internal times exclude the process launch and exit overhead that the outer timer includes.
+
+The ZIP-ready measurement excludes the candidate's 1.682 seconds of separate archive checks and both ZIP hashes. The older endpoint including those operations shows 14.83×. With extraction, type resolution and HTTP checks included, the measured ratio was 2.01×. The HTTP render checks alone took 36.869 seconds for the candidate and 31.839 seconds for the control. This includes first execution and validation. The observed increase of 5.030 seconds warrants investigation before deployment. A single run does not measure steady-state request latency.
+
+## Correctness and scope
+
+Both packages had one generated BenchmarkViews.dll with Global.asax, all page types and the original eight input assemblies alongside it. Both System.Web hosts resolved all 10,573 views. All 5,200 responses matched the original status, MIME and HTML digest. Input hashes, configuration, dependencies, static output, mapping filenames, virtual paths and CLR names matched. Each path rejected a missing mapping, both invalid member cases and nested configuration. The response-list SHA-256 was `df998d686b56380be751e53d76783a98f897af84a3b1d9b13b9db27da74f1d17`.
+
+The candidate used 60 groups of generated bodies and emitted 10,449 page forwarders using checked Roslyn examples. A local comparison against the all-Roslyn path matched the decoded IL and method definitions for 21,348 methods, assembly references and the other 21,223 uncompressed files. Independently parsing every Razor file and enabling literal sharing produced identical bytes for all 21,224 entries. The resulting DLL SHA-256 matched the Windows candidate at `c2913bb2cf0f2ea533289d6b9d047567a148f2902a813e6e92b057befcd52c90`.
+
+This is an experimental compiler for a repetitive synthetic site. Its generated inheritance structure differs from the control. Reflection, caller-dependent code, other Web.config features, custom providers and behavior on a production application remain outside this evidence. See [scope and reproduction](README.md).
+
+## Earlier Windows run with literal sharing and Roslyn-generated page classes
+
+The figures below use the earlier endpoint including ZIP validation and hashing. The candidate's ZIP was complete at 8.616 seconds in that run.
+
 The .NET 10 build with within-build Razor sharing took **10.135 seconds through ZIP** and **55.354 seconds including verification**. The same-run control took 63.494 and 106.585 seconds. The measured ratios were 6.265× and 1.926×. Both missed 100×.
 
 [Windows run](https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49079164807/job/150970001581) · [Measured code](https://github.com/marafiq/BenchmarksPerformanceIssues/tree/d2241bef6f3950d58e25e484cdccdb9ac78a44fb/benchmarks/mvc53/net10) · [Differential test](https://github.com/marafiq/BenchmarksPerformanceIssues/blob/d2241bef6f3950d58e25e484cdccdb9ac78a44fb/benchmarks/mvc53/net10/parity.py)

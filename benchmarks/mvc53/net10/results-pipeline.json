@@ -1,0 +1,118 @@
+{
+  "run": "https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49080780062/job/150975089069",
+  "commit": "15ec978a1f352462d053bbc6bcaaf59805a5d258",
+  "environment": {
+    "runner": "windows-2022",
+    "logicalCPUs": 4,
+    "sdk": "10.0.405",
+    "frameworkRelease": 533509,
+    "targetFramework": "4.8",
+    "mvc": "5.3.0",
+    "webPages": "3.3.0",
+    "order": [
+      "C",
+      "A"
+    ]
+  },
+  "fixture": {
+    "areas": 52,
+    "routes": 5200,
+    "views": 10573
+  },
+  "units": "seconds unless specified",
+  "zipReadySpeedup": 22.55265565847823,
+  "zipReadyTarget": 0.7312305730000003,
+  "zipReadyTargetMet": false,
+  "verifiedSpeedup": 2.006330046621512,
+  "candidate": {
+    "label": "C",
+    "compiler": "net10",
+    "release": 2.0373726999999917,
+    "combined": 1.2049531000000115,
+    "sourceMerge": {
+      "views": 10573,
+      "groups": 60,
+      "units": 128,
+      "imageBytes": 3214848,
+      "forwarders": 10449
+    },
+    "zipReady": 3.2423258000000033,
+    "archiveChecks": 1.6822743000000173,
+    "hashSeconds": 0.0054876000000376735,
+    "toZIP": 4.930087700000058,
+    "zipBytes": 6741353,
+    "sha256": "6c3565525ab7e6531384ea3edec8a1fccaafc5780b0ff7de3459c292be5c6465",
+    "files": 10573,
+    "dlls": 1,
+    "mergedDlls": 1,
+    "packageChecks": 15.189252599999918,
+    "render": 41.284156900000085,
+    "total": 61.40349720000006
+  },
+  "control": {
+    "label": "A",
+    "compiler": "shared",
+    "processes": [
+      43.30642069999999
+    ],
+    "release": 4.763970399999948,
+    "views": 43.30643630000009,
+    "zip": 6.666108399999985,
+    "zipReady": 73.12305730000003,
+    "hashSeconds": 0.00680699999998069,
+    "toZIP": 73.12986430000001,
+    "zipBytes": 8447782,
+    "sha256": "c10f9287a63911b569f5337600aa8d574444c2235ca419528e93212f7240e0b5",
+    "merge": 14.417800100000022,
+    "preMergeChecks": 3.9755490999999665,
+    "mergeTool": {
+      "seconds": 14.417800100000022,
+      "returncode": 0,
+      "bits": 32,
+      "peakMiB": 580.2,
+      "toolHash": "1af5ac5154b2dc8c3af61429ec3bd947d91a0592cfe357a251fa69bfaee9c6a1",
+      "overlappedMappings": 10507,
+      "sdkSeconds": 13.727351999999996,
+      "viewAssemblies": 66,
+      "viewMappings": 10573
+    },
+    "files": 10573,
+    "dlls": 66,
+    "mergedDlls": 1,
+    "packageChecks": 13.844017899999926,
+    "render": 36.22179920000008,
+    "total": 123.19568140000001
+  },
+  "candidateInternalSeconds": {
+    "scan": 0.148,
+    "razor": 0.607,
+    "combine": 0.477,
+    "wait": 0.73,
+    "bindSetup": 0.015,
+    "roslyn": 0.734,
+    "forwarders": 0.38,
+    "contentConcurrent": 0.8,
+    "publish": 0.054,
+    "total": 3.144
+  },
+  "concurrentDuration": "contentConcurrent overlaps compilation. Candidate preparation overlaps the app rebuild.",
+  "renderChecksSeconds": {
+    "candidate": 36.869,
+    "control": 31.839
+  },
+  "typeResolutionSeconds": {
+    "candidate": 3.317,
+    "control": 3.26
+  },
+  "viewAssemblySHA256": {
+    "candidate": "c2913bb2cf0f2ea533289d6b9d047567a148f2902a813e6e92b057befcd52c90",
+    "control": "d8cf77ad9a1cd3e68a14f02acfd1fa3c4d0595a7e98fa5426ebfae6ea551f211"
+  },
+  "responseListSHA256": "df998d686b56380be751e53d76783a98f897af84a3b1d9b13b9db27da74f1d17",
+  "negativeControlsPerBuild": [
+    "missing mapping",
+    "MissingTypedMember",
+    "MissingSharedMember",
+    "unsupported nested configuration"
+  ]
+}

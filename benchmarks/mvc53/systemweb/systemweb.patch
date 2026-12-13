@@ -1,0 +1,257 @@
+From d45f35aac2d3fb16f9f3774667500eb6ab24eaca Mon Sep 17 00:00:00 2001
+From: Clean MVC benchmark <benchmark@localhost>
+Date: Sun, 13 Dec 2026 00:13:37 -0500
+Subject: [PATCH] Group Razor virtual files per Views scope and emit through
+ in-process Roslyn for clean builds
+
+---
+ System.Web/Compilation/Roslyn/BatchHost.cs    | 52 +++++++++++++
+ System.Web/Compilation/Roslyn/Worker.cs       | 73 +++++++++++++++++++
+ .../MapPathBasedVirtualPathProvider.cs        | 57 +++++++++++++++
+ 3 files changed, 182 insertions(+)
+ create mode 100644 System.Web/Compilation/Roslyn/BatchHost.cs
+ create mode 100644 System.Web/Compilation/Roslyn/Worker.cs
+
+diff --git a/System.Web/Compilation/Roslyn/BatchHost.cs b/System.Web/Compilation/Roslyn/BatchHost.cs
+new file mode 100644
+index 0000000..542e4fa
+--- /dev/null
++++ b/System.Web/Compilation/Roslyn/BatchHost.cs
+@@ -0,0 +1,52 @@
++using System;
++using System.CodeDom.Compiler;
++using System.IO;
++using System.Reflection;
++using System.Web.Hosting;
++
++[assembly: System.Web.PreApplicationStartMethod(typeof(BatchHost.Startup), "Start")]
++
++namespace BatchHost {
++    public static class Startup {
++        public static void Start() {
++            if (Environment.GetEnvironmentVariable("MVC53_GROUP") == "1")
++                HostingEnvironment.RegisterVirtualPathProvider(new MapPathBasedVirtualPathProvider());
++        }
++    }
++
++    public sealed class Provider : Microsoft.CSharp.CSharpCodeProvider {
++        private delegate CompilerResults Compile(CompilerParameters options, string[] files);
++        private static readonly Lazy<Compile> Engine = new Lazy<Compile>(() => {
++            string path = Environment.GetEnvironmentVariable("MVC53_ENGINE");
++            if (String.IsNullOrEmpty(path) || !Path.IsPathRooted(path))
++                throw new InvalidOperationException("Missing build-only Roslyn engine");
++            AppDomain.CurrentDomain.AssemblyResolve += (sender, args) => {
++                var requested = new AssemblyName(args.Name);
++                switch (requested.Name) {
++                    case "System.Runtime.CompilerServices.Unsafe":
++                    case "System.Collections.Immutable":
++                    case "System.Reflection.Metadata":
++                    case "System.Memory":
++                    case "System.Buffers":
++                    case "System.Numerics.Vectors":
++                    case "System.Threading.Tasks.Extensions":
++                        var file = Path.Combine(Path.GetDirectoryName(path), requested.Name + ".dll");
++                        if (!File.Exists(file)) return null;
++                        var candidate = AssemblyName.GetAssemblyName(file);
++                        if (candidate.Version < requested.Version ||
++                            !String.Equals(BitConverter.ToString(candidate.GetPublicKeyToken()),
++                                BitConverter.ToString(requested.GetPublicKeyToken()), StringComparison.Ordinal))
++                            return null;
++                        return Assembly.LoadFrom(file);
++                    default: return null;
++                }
++            };
++            var method = Assembly.LoadFrom(path).GetType("BatchCompiler.Worker", true).GetMethod("Run");
++            return (Compile)Delegate.CreateDelegate(typeof(Compile), method);
++        });
++
++        public override CompilerResults CompileAssemblyFromFile(CompilerParameters options, params string[] files) {
++            return Engine.Value(options, files);
++        }
++    }
++}
+diff --git a/System.Web/Compilation/Roslyn/Worker.cs b/System.Web/Compilation/Roslyn/Worker.cs
+new file mode 100644
+index 0000000..0518a91
+--- /dev/null
++++ b/System.Web/Compilation/Roslyn/Worker.cs
+@@ -0,0 +1,73 @@
++using System;
++using System.CodeDom.Compiler;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Reflection;
++using System.Text;
++using Microsoft.CodeAnalysis;
++using Microsoft.CodeAnalysis.CSharp;
++using Microsoft.CodeAnalysis.Text;
++
++namespace BatchCompiler {
++    public static class Worker {
++        private static readonly ConcurrentDictionary<string, PortableExecutableReference> Cache =
++            new ConcurrentDictionary<string, PortableExecutableReference>(StringComparer.OrdinalIgnoreCase);
++
++        private static string Resolve(string path) {
++            if (Path.IsPathRooted(path)) return Path.GetFullPath(path);
++            return Assembly.Load(new AssemblyName(Path.GetFileNameWithoutExtension(path))).Location;
++        }
++
++        public static CompilerResults Run(CompilerParameters p, string[] files) {
++            var watch = Stopwatch.StartNew();
++            if (p.GenerateExecutable || p.GenerateInMemory || p.IncludeDebugInformation ||
++                p.EmbeddedResources.Count != 0 || p.LinkedResources.Count != 0 ||
++                !String.IsNullOrEmpty(p.Win32Resource) || !String.IsNullOrWhiteSpace(p.CompilerOptions))
++                throw new NotSupportedException("Unsupported compiler settings for release views " + p.CompilerOptions);
++
++            var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++            paths.Add(String.IsNullOrEmpty(p.CoreAssemblyFileName) ? typeof(object).Assembly.Location : Resolve(p.CoreAssemblyFileName));
++            foreach (string reference in p.ReferencedAssemblies) {
++                if (!String.Equals(Path.GetFileName(reference), "BatchHost.dll", StringComparison.OrdinalIgnoreCase))
++                    paths.Add(Resolve(reference));
++            }
++            var references = paths.Select(path => Cache.GetOrAdd(path, value => MetadataReference.CreateFromFile(value))).ToArray();
++            var parseOptions = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.CSharp5);
++            var trees = new SyntaxTree[files.Length];
++            System.Threading.Tasks.Parallel.For(0, files.Length, i => {
++                var text = SourceText.From(File.ReadAllText(files[i]), Encoding.UTF8);
++                trees[i] = CSharpSyntaxTree.ParseText(text, parseOptions, files[i]);
++            });
++            var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
++                optimizationLevel: OptimizationLevel.Release,
++                assemblyIdentityComparer: DesktopAssemblyIdentityComparer.Default,
++                generalDiagnosticOption: p.TreatWarningsAsErrors ? ReportDiagnostic.Error : ReportDiagnostic.Default,
++                warningLevel: p.WarningLevel < 0 ? 4 : p.WarningLevel,
++                concurrentBuild: true, deterministic: true);
++            var name = Path.GetFileNameWithoutExtension(p.OutputAssembly);
++            var compilation = CSharpCompilation.Create(name, trees, references, options);
++            var r = new CompilerResults(p.TempFiles);
++            Microsoft.CodeAnalysis.Emit.EmitResult emitted;
++            using (var stream = new FileStream(p.OutputAssembly, FileMode.CreateNew, FileAccess.Write, FileShare.None))
++                emitted = compilation.Emit(stream);
++            foreach (var d in emitted.Diagnostics) {
++                if (d.Severity != DiagnosticSeverity.Error && d.Severity != DiagnosticSeverity.Warning) continue;
++                var span = d.Location.GetMappedLineSpan();
++                r.Errors.Add(new CompilerError(span.Path ?? "", span.StartLinePosition.Line + 1,
++                    span.StartLinePosition.Character + 1, d.Id, d.GetMessage()) { IsWarning = d.Severity == DiagnosticSeverity.Warning });
++                r.Output.Add(d.ToString());
++            }
++            if (emitted.Success) r.PathToAssembly = p.OutputAssembly;
++            else {
++                File.Delete(p.OutputAssembly);
++                r.NativeCompilerReturnValue = 1;
++            }
++            File.AppendAllText(Environment.GetEnvironmentVariable("MVC53_METRICS"),
++                String.Join(",", name, files.Length, watch.ElapsedTicks, Stopwatch.Frequency, Cache.Count, emitted.Success) + Environment.NewLine);
++            return r;
++        }
++    }
++}
+diff --git a/System.Web/Hosting/MapPathBasedVirtualPathProvider.cs b/System.Web/Hosting/MapPathBasedVirtualPathProvider.cs
+index 4cc2b6b..64531ff 100644
+--- a/System.Web/Hosting/MapPathBasedVirtualPathProvider.cs
++++ b/System.Web/Hosting/MapPathBasedVirtualPathProvider.cs
+@@ -14,6 +14,17 @@ namespace System.Web.Hosting {
+ using System;
+ using System.IO;
+ using System.Collections;
++#if MVC53_BATCH_HOST
++using System.Collections.Generic;
++using System.Linq;
++
++internal sealed class MapPathBasedVirtualPathProvider : VirtualPathProvider {
++    public override VirtualDirectory GetDirectory(string virtualDir) {
++        var directory = Previous.GetDirectory(virtualDir);
++        return directory == null ? null : new MapPathBasedVirtualDirectory(directory);
++    }
++}
++#else
+ using System.Collections.Specialized;
+ using System.Globalization;
+ using System.Configuration;
+@@ -197,32 +208,77 @@ internal class MapPathBasedVirtualFile: VirtualFile {
+     }
+ }
+ 
++#endif
++
+ internal class MapPathBasedVirtualDirectory: VirtualDirectory {
++#if MVC53_BATCH_HOST
++    private readonly VirtualDirectory original;
++    private readonly bool group;
++
++    internal MapPathBasedVirtualDirectory(VirtualDirectory directory) : base(directory.VirtualPath) {
++        original = directory;
++        group = VirtualPath.TrimEnd('/').EndsWith("/Views", StringComparison.OrdinalIgnoreCase);
++    }
++
++    private static IEnumerable<VirtualFile> RazorTree(VirtualDirectory directory, bool scopeRoot) {
++        bool configured = false;
++        foreach (VirtualFile file in directory.Files) {
++            if (scopeRoot && file.Name.Equals("Web.config", StringComparison.OrdinalIgnoreCase)) {
++                configured = true;
++                continue;
++            }
++            if (!file.Name.EndsWith(".cshtml", StringComparison.OrdinalIgnoreCase))
++                throw new InvalidOperationException("Unsupported file or configuration boundary " + file.VirtualPath);
++            yield return file;
++        }
++        if (scopeRoot && !configured)
++            throw new InvalidOperationException("Missing Views/Web.config in " + directory.VirtualPath);
++        foreach (VirtualDirectory child in directory.Directories)
++            foreach (VirtualFile file in RazorTree(child, false))
++                yield return file;
++    }
++#else
+ 
+     public MapPathBasedVirtualDirectory(string virtualPath) : base(virtualPath) { }
+ 
++#endif
++
+     public override IEnumerable Directories {
+         get {
++#if MVC53_BATCH_HOST
++            if (group) return new VirtualDirectory[0];
++            return original.Directories.Cast<VirtualDirectory>().Select(child => new MapPathBasedVirtualDirectory(child));
++#else
+             return new MapPathBasedVirtualPathCollection(
+                 System.Web.VirtualPath.CreateNonRelative(VirtualPath), RequestedEntryType.Directories);
++#endif
+         }
+     }
+ 
+     public override IEnumerable Files {
+         get {
++#if MVC53_BATCH_HOST
++            return group ? RazorTree(original, true) : original.Files;
++#else
+             return new MapPathBasedVirtualPathCollection(
+                 System.Web.VirtualPath.CreateNonRelative(VirtualPath), RequestedEntryType.Files);
++#endif
+         }
+     }
+ 
+     public override IEnumerable Children {
+         get {
++#if MVC53_BATCH_HOST
++            return original.Children;
++#else
+             return new MapPathBasedVirtualPathCollection(
+                 System.Web.VirtualPath.CreateNonRelative(VirtualPath), RequestedEntryType.All);
++#endif
+         }
+     }
+ }
+ 
++#if !MVC53_BATCH_HOST
+ internal enum RequestedEntryType {
+     Files,
+     Directories,
+@@ -441,4 +497,5 @@ public class TestEnum {
+ }
+ #endif
+ 
++#endif
+ }

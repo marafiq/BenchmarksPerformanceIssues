@@ -1,0 +1,158 @@
+name: Check view lookup with and without a .compiled mapping
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-mapping-check.yml']
+permissions: {}
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - name: Compare fresh System.Web application domains using the same DLL bytes
+        shell: python
+        run: |
+          import io, json, os, platform, shutil, statistics, subprocess, tempfile, time, urllib.request, winreg, zipfile
+          import xml.etree.ElementTree as XML
+          from pathlib import Path
+
+          exe = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/aspnet_compiler.exe'
+          assert exe.is_file()
+          with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full') as key:
+              release = winreg.QueryValueEx(key, 'Release')[0]
+          assert release >= 528040
+          print('Compiler', exe, 'Windows', platform.version(), 'framework release', release, 'logical CPUs', os.cpu_count(), flush=True)
+          root = Path(tempfile.mkdtemp(prefix='mvc53-'))
+          libs = root / 'libs'
+          libs.mkdir()
+          for package,version,tfm in [('microsoft.aspnet.mvc','5.3.0','net45'), ('microsoft.aspnet.webpages','3.3.0','net45'), ('microsoft.aspnet.razor','3.3.0','net45'), ('microsoft.web.infrastructure','1.0.0','net40')]:
+              url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg'
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=40) as response:
+                          data = response.read()
+                      break
+                  except OSError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(2)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  names = [n for n in z.namelist() if n.startswith('lib/') and n.count('/') == 2 and n.lower().endswith('.dll')]
+                  files = [n for n in names if n.split('/')[1] == tfm] or names
+                  assert files, package
+                  for name in files:
+                      (libs / Path(name).name).write_bytes(z.read(name))
+                      print(package, version, name)
+
+          viewconfig = """<configuration>
+          <configSections>
+          <sectionGroup name="system.web.webPages.razor" type="System.Web.WebPages.Razor.Configuration.RazorWebSectionGroup, System.Web.WebPages.Razor">
+          <section name="host" type="System.Web.WebPages.Razor.Configuration.HostSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          <section name="pages" type="System.Web.WebPages.Razor.Configuration.RazorPagesSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          </sectionGroup>
+          </configSections>
+          <system.web.webPages.razor>
+          <host factoryType="System.Web.Mvc.MvcWebRazorHostFactory, System.Web.Mvc"/>
+          <pages pageBaseType="System.Web.Mvc.WebViewPage">
+          <namespaces><add namespace="System.Web.Mvc"/><add namespace="System.Web.Mvc.Html"/></namespaces>
+          </pages>
+          </system.web.webPages.razor>
+          </configuration>"""
+
+          def generate(site, folders, count):
+              shutil.copytree(libs, site / 'bin')
+              (site / 'Views').mkdir()
+              (site / 'Views/Web.config').write_text(viewconfig)
+              expected = set()
+              for i in range(count):
+                  rel = f'Views/F{i % folders:02d}/Page{i:03d}.cshtml'
+                  page = site / rel
+                  page.parent.mkdir(exist_ok=True)
+                  expected.add('/' + rel.lower())
+                  rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                  page.write_text('@model System.String\n<h1>Page ' + str(i) + '</h1>\n' + '\n'.join(rows))
+              return expected
+
+          import hashlib
+          host = root / 'ProbeHost.cs'
+          host.write_text("""
+          using System;
+          using System.Web.Compilation;
+          public sealed class ProbeHost : MarshalByRefObject {
+              public string Check(string path) {
+                  try {
+                      Type t = BuildManager.GetCompiledType(path);
+                      if (t == null) return "NO_TYPE";
+                      return "OK " + t.FullName + " " + t.Assembly.GetName().Name;
+                  } catch (Exception ex) {
+                      return "ERROR " + ex.GetType().FullName + " " + ex.Message;
+                  }
+              }
+          }""")
+          runner = root / 'Check.cs'
+          runner.write_text("""
+          using System;
+          using System.IO;
+          using System.Web.Hosting;
+          class Check {
+              static int Main(string[] args) {
+                  var host = (ProbeHost)ApplicationHost.CreateApplicationHost(
+                      typeof(ProbeHost), "/", Path.GetFullPath(args[0]) + Path.DirectorySeparatorChar);
+                  Console.WriteLine("TARGET " + host.Check("~/Views/F00/Page000.cshtml"));
+                  Console.WriteLine("SIBLING " + host.Check("~/Views/F00/Page002.cshtml"));
+                  return 0;
+              }
+          }""")
+          csc = exe.with_name('csc.exe')
+          probelib = root / 'ProbeHost.dll'
+          probe = root / 'Check.exe'
+          subprocess.run([str(csc),'-nologo','-target:library','-r:System.Web.dll','-out:'+str(probelib),str(host)],check=True)
+          subprocess.run([str(csc),'-nologo','-platform:x64','-r:System.Web.dll','-r:'+str(probelib),'-out:'+str(probe),str(runner)],check=True)
+          site = root / 'site'
+          expected = generate(site,2,4)
+          shutil.copy2(probelib, site/'bin/ProbeHost.dll')
+          (site / 'Web.config').write_text('<configuration><system.web><compilation debug="false" targetFramework="4.8"/><httpRuntime targetFramework="4.8"/></system.web></configuration>')
+          build = root / 'compiled'
+          subprocess.run([str(exe),'-nologo','-c','-v','/','-p',str(site),str(build)],check=True)
+          sdk = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft SDKs/Windows'
+          merge = sorted(sdk.rglob('aspnet_merge.exe'), key=lambda x: ('4.8' in str(x),'x64' in str(x).lower(),str(x)),reverse=True)[0]
+          for merged in [False, True]:
+              label = 'merged' if merged else 'unmerged'
+              template = root / label
+              shutil.copytree(build,template)
+              if merged:
+                  subprocess.run([str(merge),str(template),'-o','BenchmarkViews','-nologo'],check=True)
+              assert XML.parse(template/'PrecompiledApp.config').getroot().get('updatable') == 'false'
+              mappings = {}
+              for f in (template / 'bin').glob('*.compiled'):
+                  node = XML.parse(f).getroot()
+                  key = node.get('virtualPath','').lower()
+                  if key.endswith('.cshtml'):
+                      mappings[key] = (f,node.attrib['assembly'])
+              assert mappings.keys() == expected
+              names = set(name for f,name in mappings.values())
+              if merged:
+                  assert len(names) == 1
+              omit = mappings['/views/f00/page000.cshtml'][0]
+              print('MAPPINGS', label,len(mappings),'view DLLs',len(names),'target mapping',omit.name,flush=True)
+              def inventory(folder):
+                  return {f.relative_to(folder):hashlib.sha256(f.read_bytes()).hexdigest() for f in folder.rglob('*') if f.is_file()}
+              original = inventory(template)
+              original_omit = omit.relative_to(template)
+              for condition in ['intact','omitted','restored']:
+                  dest = root / (label+'-'+condition)
+                  shutil.copytree(template,dest,ignore=shutil.ignore_patterns(omit.name))
+                  if condition != 'omitted':
+                      shutil.copy2(omit,dest/original_omit)
+                  required = {k:v for k,v in original.items() if condition != 'omitted' or k != original_omit}
+                  assert inventory(dest) == required
+                  result = subprocess.run([str(probe),str(dest)],capture_output=True,text=True,errors='replace',timeout=75)
+                  print('CHECK',label,condition,flush=True)
+                  print(result.stdout, result.stderr[:1300],flush=True)
+                  result.check_returncode()
+                  assert 'SIBLING OK ' in result.stdout
+                  assert ('TARGET OK ' in result.stdout) == (condition != 'omitted')
+                  if condition == 'omitted':
+                      assert 'TARGET ERROR ' in result.stdout or 'TARGET NO_TYPE' in result.stdout
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as notes:
+                      print('###',label,condition,'\n\n~~~\n'+result.stdout+'~~~',file=notes)

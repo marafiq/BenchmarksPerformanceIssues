@@ -1,4 +1,4 @@
-name: Time x64 precompilation and ASP.NET merges on 5000 MVC routes
+name: Measure SDK merge memory and actual view DLL counts with 5000 routes
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -7,7 +7,13 @@ permissions: {}
 jobs:
   benchmark:
     runs-on: windows-2022
-    timeout-minutes: 48
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        rows: [12, 72]
+    env:
+      ROWS: ${{ matrix.rows }}
     steps:
       - name: Generate the fixture, register 5000 routes and warm up
         shell: python
@@ -74,7 +80,7 @@ jobs:
                   page = site / rel
                   page.parent.mkdir(exist_ok=True)
                   expected.add('/' + rel.lower())
-                  rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                  rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(int(os.environ['ROWS']))]
                   page.write_text('@model System.String\n<h1>Page ' + str(i) + '</h1>\n' + '\n'.join(rows))
               return expected
 
@@ -106,7 +112,7 @@ jobs:
                           route = a + '/' + ctrl + '/' + page
                           controllers.append('context.MapRoute("' + route.replace('/','_') + '", "' + route + '", new { controller="' + ctrl + '", action="' + page + '" }, new string[] { "Sample.Areas.' + a + '" });')
                           actions.append('public ActionResult ' + page + '() { return View("' + page + '", (object)"Sample"); }')
-                          rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                          rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(int(os.environ['ROWS']))]
                           (folder / (page + '.cshtml')).write_text('@model System.String\n<h1>' + route + '</h1>\n@Html.Partial("_Summary", (object)Model)\n' + '\n'.join(rows))
                           routes += 1
                       actions.append('}')
@@ -143,7 +149,7 @@ jobs:
               checker.unlink()
               expected = {'/' + v.relative_to(site).as_posix().lower() for v in site.rglob('*.cshtml')}
               assert len(expected) == 5101
-              print('AREAS',50,'controllers',500,'routes',routes,'views',len(expected),'directories',len({v.parent for v in site.rglob('*.cshtml')}),flush=True)
+              print('AREAS',50,'rows',os.environ['ROWS'],'controllers',500,'routes',routes,'views',len(expected),'directories',len({v.parent for v in site.rglob('*.cshtml')}),flush=True)
               return expected
 
           def run(site, expected, mode, serial):
@@ -223,15 +229,53 @@ jobs:
                   print(f'## MVC 5.3 on 50 Areas with 5,101 CSHTML files\n\nClean Framework64 precompile in {duration:.3f} seconds. Merges use separate copies of the same output. Copy and mapping validation are excluded.\n\n|Mode|Merge seconds|Combined seconds|View DLLs|All bin DLLs|.compiled files|\n|---|---:|---:|---:|---:|---:|',file=notes)
                   print(f"|None|0|{duration:.3f}|{n}|{before['total_bin_dlls']}|{before['compiled_files']}|",file=notes)
           else:
+              import ctypes
               mode = sys.argv[1]
-              assert mode in ['w','o']
+              assert mode in ('o', 'w', 'wa', 'host64')
               dest = root / ('merge-' + mode)
-              shutil.copytree(root / 'app-out-1',dest)
+              shutil.copytree(root / 'app-out-1', dest)
+              command = [str(merger),str(dest),'-' + mode[0] if mode != 'host64' else '-o','BenchViews','-nologo']
+              if mode == 'wa':
+                  command.append('-a')
+              if mode == 'host64':
+                  original = json.loads((root / 'original.json').read_text())
+                  if original['bits'] != 32 or not original['exitcode']:
+                      print('No additional x64 diagnostic needed')
+                      sys.exit(0)
+                  launcher = root / 'RunSDK.cs'
+                  launcher.write_text("""using System;
+              using System.Linq;
+              public class RunSDK {
+                  public static int Main(string[] args) {
+                      try { return AppDomain.CurrentDomain.ExecuteAssembly(args[0],args.Skip(1).ToArray()); }
+                      catch (Exception e) { Console.WriteLine(e.ToString()); return 2; }
+                  }
+              }""")
+                  runner = root / 'RunSDK.exe'
+                  subprocess.run([str(exe.with_name('csc.exe')), '-nologo','-platform:x64','-out:'+str(runner),str(launcher)],check=True)
+                  command.insert(0,str(runner))
+
               start = time.perf_counter()
-              proc = subprocess.run([str(merger),str(dest), '-' + mode, 'BenchViews', '-nologo'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=750)
-              dt = time.perf_counter() - start
-              print('MERGE_STATUS',mode,dt,proc.returncode,proc.stdout[-2000:],flush=True)
-              proc.check_returncode()
+              with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True, errors='replace') as proc:
+                  wow = ctypes.c_int()
+                  handle = ctypes.c_void_p(int(proc._handle))
+                  ok = ctypes.windll.kernel32.IsWow64Process(handle,ctypes.byref(wow))
+                  bits = (32 if wow.value else 64) if ok else None
+                  stdout,_ = proc.communicate(timeout=750)
+                  dt = time.perf_counter() - start
+                  class Counters(ctypes.Structure):
+                      _fields_ = [('cb',ctypes.c_uint32),('faults',ctypes.c_uint32)] + [(k,ctypes.c_size_t) for k in 'peakWS ws peakPaged paged peakNonPaged nonPaged pagefile peakPagefile'.split()]
+                  mem = Counters()
+                  mem.cb = ctypes.sizeof(mem)
+                  mem_ok = ctypes.windll.psapi.GetProcessMemoryInfo(handle,ctypes.byref(mem),mem.cb)
+              outcome = dict(mode=mode, seconds=dt, bits=bits, peak_working_set_MiB=round(mem.peakWS / 1048576,1) if mem_ok else None, exitcode=proc.returncode)
+              print('TOOL_RESULT',json.dumps(outcome),stdout[-1100:],flush=True)
+              if mode == 'o':
+                  (root/'original.json').write_text(json.dumps(outcome))
+              if proc.returncode != 0:
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as notes:
+                      print(f"|-{mode} ({bits}-bit) failed|{dt:.3f}|n/a|n/a|n/a|n/a|",file=notes)
+                  sys.exit(0)
               after = stats(dest,json.loads((root / 'expected.json').read_text()))
               before = json.loads((root / 'before.json').read_text())
               combined = before['compile_seconds']+dt
@@ -248,12 +292,19 @@ jobs:
         id: build
         shell: cmd
         run: python area_benchmark.py build
-      - name: Merge pages (-w), compile was ${{ steps.build.outputs.timing }}
-        id: views
-        shell: cmd
-        run: python area_benchmark.py w
-      - name: Merge all (-o), page merge was ${{ steps.views.outputs.timing }}
+      - name: Native SDK merge all (-o), compile was ${{ steps.build.outputs.timing }}
         id: allout
-        if: always() && steps.build.outcome == 'success'
         shell: cmd
         run: python area_benchmark.py o
+      - name: Check x64 compatibility if the native merge ran out of memory
+        if: always() && steps.build.outcome == 'success'
+        shell: cmd
+        run: python area_benchmark.py host64
+      - name: Check page-only merge (-w)
+        if: always() && steps.build.outcome == 'success'
+        shell: cmd
+        run: python area_benchmark.py w
+      - name: Check page-only merge with force option (-w -a)
+        if: always() && steps.build.outcome == 'success'
+        shell: cmd
+        run: python area_benchmark.py wa

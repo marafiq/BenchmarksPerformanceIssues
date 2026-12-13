@@ -1,23 +1,23 @@
-From 8efa64010db6ea50eb9cca89670558ba2a158e70 Mon Sep 17 00:00:00 2001
+From e5ef94f928d911b8e8f5b57e7ca7befa8da8a4cd Mon Sep 17 00:00:00 2001
 From: Clean MVC benchmark <benchmark@localhost>
 Date: Sat, 12 Dec 2026 23:41:48 -0500
 Subject: [PATCH] Add opt-in x64 clean MVC precompilation with balanced intact
  view directories
 
 ---
- aspnet_compiler/ParallelBuild.cs   | 126 +++++++++++++++++++++++++++++
+ aspnet_compiler/ParallelBuild.cs   | 134 +++++++++++++++++++++++++++++
  aspnet_compiler/Release.csproj     |  29 +++++++
  aspnet_compiler/aspnet_compiler.cs |  16 +++-
- 3 files changed, 169 insertions(+), 2 deletions(-)
+ 3 files changed, 177 insertions(+), 2 deletions(-)
  create mode 100644 aspnet_compiler/ParallelBuild.cs
  create mode 100644 aspnet_compiler/Release.csproj
 
 diff --git a/aspnet_compiler/ParallelBuild.cs b/aspnet_compiler/ParallelBuild.cs
 new file mode 100644
-index 0000000..0385fd7
+index 0000000..1e4e40a
 --- /dev/null
 +++ b/aspnet_compiler/ParallelBuild.cs
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,134 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Diagnostics;
@@ -100,10 +100,18 @@ index 0000000..0385fd7
 +                    }
 +                    foreach (string view in j.Views) Copy(source,j.Input,view);
 +                    var sw = Stopwatch.StartNew();
-+                    using (var manager = new ClientBuildManager("/", j.Input, j.Output, new ClientBuildManagerParameter {
-+                        PrecompilationFlags = PrecompilationFlags.Clean
-+                    })) {
-+                        manager.PrecompileApplication(new CBMCallback());
++                    var launch = new ProcessStartInfo {
++                        FileName = Assembly.GetExecutingAssembly().Location,
++                        Arguments = "-nologo -c -v / -p \"" + j.Input + "\" \"" + j.Output + "\"",
++                        UseShellExecute = false,
++                        RedirectStandardOutput = true,
++                        CreateNoWindow = true
++                    };
++                    using (var worker = Process.Start(launch)) {
++                        string message = worker.StandardOutput.ReadToEnd();
++                        worker.WaitForExit();
++                        if (message.Length != 0) Console.WriteLine(message);
++                        Require(worker.ExitCode == 0, "Failed compilation in worker " + i);
 +                    }
 +                    Console.WriteLine("Worker {0} compiled {1} views in {2} ms", i,j.Views.Count,sw.ElapsedMilliseconds);
 +                });

@@ -2,6 +2,8 @@
 
 This experiment builds a non-updatable .NET Framework 4.8 site from the synthetic application in the adjacent scoped benchmark. The compiler runs on .NET 10. The deployed site uses the existing System.Web, MVC 5.3 and Web Pages 3.3 runtime.
 
+[Windows measurements and correctness results](RESULTS.md)
+
 ## Reproduce on Windows
 
 Use Windows x64 with VS 2022 MSBuild, the Framework 4.8 targeting pack and SDK, the C++ build tools for the control merger, Python 3.12, .NET 10 SDK and access to NuGet. From benchmarks/mvc53/scoped run
@@ -22,6 +24,8 @@ To run the additional rejection tests, use the previously rebuilt synthetic appl
 A is the previous shared-write compiler, with four workers and the SDK IL merger. C parses every input using Microsoft's System.Web.Razor 3.3 library, including the MVC model directive port. It combines C# before emitting one BenchmarkViews.dll for all pages and the inherited Global.asax. C has no intermediate view DLLs. It streams each mapping, marker, static file and assembly into the deployment ZIP. Both runs start with fresh directories, the same input hashes, an MSBuild Release rebuild, no shared compiler and no outputs carried over from another build.
 
 C compares generated C# bodies, base types and namespace imports within the current build. The optimizer extracts different string values only at selected method calls and ViewBag assignments. It uses the Roslyn syntax tree of the representative body to check these positions. The extracted strings stay in the individual page class and MVC still executes the common body with the current model. Other code differences create distinct groups. Every generated page has its own CLR name. This test deliberately has many structurally similar views. The speedup depends on the application's actual mix of views.
+
+If emission fails, the diagnostic path regenerates the affected pages with Razor line directives. It reports a source location only when the same diagnostic can be reproduced. Unmatched errors are labeled as generated C#.
 
 Both build timers include staging, the application rebuild, all precompilation and combining work, mapping validation, compression and ZIP hashing. The verified total includes extraction, deployed static and dependency checks, type resolution, HTTP requests and response hashing. Both outputs must pass the same System.Web host. The test also compares every mapping filename, virtual path, CLR type, static file and response, and requires the original full-scale SHA-256. Setup, a separate two-page check, comparison across both outputs and deliberate fault injection are outside both timers. A successful workflow means the correctness checks passed. The summary records whether each speed target was met separately.
 

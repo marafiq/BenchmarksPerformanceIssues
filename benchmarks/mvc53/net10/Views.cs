@@ -92,6 +92,47 @@ static class Views
         return new(src,new Shape(src.Path,""),[],output.ToString());
     }
 
+    internal static string Errors(string site, SourcePage[] inputs, CSharpCompilation compilation,
+                                  SyntaxTree application, IEnumerable<Diagnostic> diagnostics)
+    {
+        var errors = diagnostics.Where(d=>d.Severity==DiagnosticSeverity.Error).Take(16).ToArray();
+        var views = inputs.ToDictionary(p=>p.Path,StringComparer.Ordinal);
+        var paths = errors.Select(d=>d.Location.SourceTree?.FilePath).OfType<string>()
+            .Where(views.ContainsKey).Distinct(StringComparer.Ordinal);
+        var originals = new List<SyntaxTree> { application };
+        foreach (var path in paths)
+        {
+            var src = views[path];
+            var host = new RazorHost(src.Imports,Path.GetFileName(src.Path).Equals("_ViewStart.cshtml",StringComparison.OrdinalIgnoreCase));
+            var engine = new RazorTemplateEngine(host);
+            using var reader = new StreamReader(Path.Combine(site,path[1..]),new UTF8Encoding(false,true));
+            var result = engine.GenerateCode(reader,src.Name,"ASP",path);
+            if (!result.Success) continue;
+            var unit = result.GeneratedCode;
+            var page = Original(src,unit,unit.Namespaces[0].Types[0]);
+            originals.Add(CSharpSyntaxTree.ParseText(page.Standalone!,Program.Options,path,Encoding.UTF8));
+        }
+        var mapped = compilation.RemoveAllSyntaxTrees().AddSyntaxTrees(originals).GetDiagnostics()
+            .Where(d=>d.Severity==DiagnosticSeverity.Error && d.Location.GetMappedLineSpan().HasMappedPath)
+            .ToList();
+        var output = new List<string>();
+        foreach (var error in errors)
+        {
+            var match = mapped.FirstOrDefault(d=>d.Location.SourceTree?.FilePath==error.Location.SourceTree?.FilePath &&
+                d.Id==error.Id && d.GetMessage()==error.GetMessage());
+            if (match==null)
+                output.Add("Generated C# " + error);
+            else
+            {
+                var location = match.Location.GetMappedLineSpan();
+                var point = location.StartLinePosition;
+                output.Add($"{location.Path}({point.Line+1},{point.Character+1}): error {match.Id}: {match.GetMessage()}");
+                mapped.Remove(match);
+            }
+        }
+        return string.Join("\n",output);
+    }
+
     private static bool Eligible(string body, int[] offsets)
     {
         const string prefix = "class Test { void Execute() {\n";

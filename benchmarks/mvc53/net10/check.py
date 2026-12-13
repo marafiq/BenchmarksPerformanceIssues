@@ -6,8 +6,6 @@ import tempfile
 import subprocess
 import shutil
 import zipfile
-import xml.etree.ElementTree as XML
-import re
 
 args=argparse.ArgumentParser()
 args.add_argument('compiler',type=Path)
@@ -25,6 +23,7 @@ def compile_site(label,fail=None):
         assert proc.returncode and fail in text and not out.exists(),text[:1200]
         assert not list(temp.glob(label+'.zip.stage-*'))
         print('Rejected',label,fail,flush=True)
+        return text
     else:
         assert proc.returncode==0 and out.is_file(),text[:1200]
         return out,text
@@ -51,7 +50,11 @@ with tempfile.TemporaryDirectory() as t:
         assert all(s.encode('utf-16-le') in image for s in ('Red','Green','Blue'))
         validate(path,site,temp,3,dict(views=3,imageBytes=len(image)))
     two.write_text(body.replace('Model.Id','Model.MissingSharedMember'))
-    compile_site('member','MissingSharedMember')
+    message=compile_site('member','MissingSharedMember')
+    assert '/Views/Two.cshtml(3,' in message and 'Generated C#' not in message,message[:1200]
+    two.write_text('@model Bench.Row\n<p>@Model.MissingTypedMember</p>')
+    message=compile_site('short-member','MissingTypedMember')
+    assert '/Views/Two.cshtml(2,' in message and 'Generated C#' not in message,message[:1200]
     two.write_text('@model Bench.Row\n@model System.String\n<div>@Model</div>')
     compile_site('twomodels','Only one @model')
     two.write_text('@model Bench.Row\n@inherits System.Web.Mvc.WebViewPage<Bench.Row>\n@Model')

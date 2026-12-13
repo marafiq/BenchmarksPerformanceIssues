@@ -74,8 +74,8 @@ internal static class Program
         double combined = sw.Elapsed.TotalSeconds;
         {
             var result = compilation.Emit(image);
-            if (!result.Success) throw new InvalidDataException(string.Join("\n",result.Diagnostics
-                .Where(d=>d.Severity==DiagnosticSeverity.Error).Take(16).Select(d=>d.ToString())));
+            if (!result.Success)
+                throw new InvalidDataException(Views.Errors(site,inputs,compilation,trees[^1],result.Diagnostics));
         }
         double emitted = sw.Elapsed.TotalSeconds;
         image.Position = 0;

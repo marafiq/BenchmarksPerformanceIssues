@@ -1,4 +1,4 @@
-name: MVC 5.3 x64 same-runner folder and fixed-name comparison
+name: MVC 5.3 x64 precompile 5000 routes in 50 Areas
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -7,11 +7,13 @@ permissions: {}
 jobs:
   benchmark:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 48
     steps:
-      - name: Compare 3,000 views on one Windows agent
+      - name: Generate the fixture, register 5000 routes and warm up
         shell: python
         run: |
+          from pathlib import Path
+          source = r'''
           import io, json, os, platform, shutil, statistics, subprocess, tempfile, time, urllib.request, winreg, zipfile
           import xml.etree.ElementTree as XML
           from pathlib import Path
@@ -22,10 +24,13 @@ jobs:
               release = winreg.QueryValueEx(key, 'Release')[0]
           assert release >= 528040
           print('Compiler', exe, 'Windows', platform.version(), 'framework release', release, 'logical CPUs', os.cpu_count(), flush=True)
-          root = Path(tempfile.mkdtemp(prefix='mvc53-'))
+          root = Path(os.environ['RUNNER_TEMP']) / 'mvc53areas'
+          root.mkdir(exist_ok=True)
           libs = root / 'libs'
-          libs.mkdir()
+          libs.mkdir(exist_ok=True)
           for package,version,tfm in [('microsoft.aspnet.mvc','5.3.0','net45'), ('microsoft.aspnet.webpages','3.3.0','net45'), ('microsoft.aspnet.razor','3.3.0','net45'), ('microsoft.web.infrastructure','1.0.0','net40')]:
+              if (root / "ready").exists():
+                  continue
               url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg'
               for attempt in range(3):
                   try:
@@ -73,6 +78,74 @@ jobs:
                   page.write_text('@model System.String\n<h1>Page ' + str(i) + '</h1>\n' + '\n'.join(rows))
               return expected
 
+          def generate_areas(site):
+              shutil.copytree(libs, site / 'bin')
+              (site / 'Views/Shared').mkdir(parents=True)
+              (site / 'Views/Web.config').write_text(viewconfig)
+              (site / 'Views/Shared/_Layout.cshtml').write_text('<html><body>@RenderBody()</body></html>\n')
+              (site / 'Global.asax').write_text('<%@ Application Inherits="Sample.WebApplication" Language="C#" %>')
+              controllers = ['using System.Web.Mvc;', 'namespace Sample { public class WebApplication : System.Web.HttpApplication { protected void Application_Start() { AreaRegistration.RegisterAllAreas(); } } }']
+              routes = 0
+              for area in range(50):
+                  a = f'Area{area:02d}'
+                  views = site / 'Areas' / a / 'Views'
+                  (views / 'Shared').mkdir(parents=True)
+                  (views / 'Web.config').write_text(viewconfig)
+                  (views / '_ViewStart.cshtml').write_text('@{ Layout = "~/Views/Shared/_Layout.cshtml"; }\n')
+                  (views / 'Shared/_Summary.cshtml').write_text('@model System.String\n<aside>@Model</aside>\n')
+                  controllers.append('namespace Sample.Areas.' + a + ' {')
+                  controllers.append('public class Registration : AreaRegistration { public override string AreaName { get { return "' + a + '"; } } public override void RegisterArea(AreaRegistrationContext context) {')
+                  actions = []
+                  for c in range(10):
+                      ctrl = f'Section{c:02d}'
+                      folder = views / ctrl
+                      folder.mkdir()
+                      actions.append('public class ' + ctrl + 'Controller : Controller {')
+                      for k in range(10):
+                          page = f'Page{k:02d}'
+                          route = a + '/' + ctrl + '/' + page
+                          controllers.append('context.MapRoute("' + route.replace('/','_') + '", "' + route + '", new { controller="' + ctrl + '", action="' + page + '" }, new string[] { "Sample.Areas.' + a + '" });')
+                          actions.append('public ActionResult ' + page + '() { return View("' + page + '", (object)"Sample"); }')
+                          rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                          (folder / (page + '.cshtml')).write_text('@model System.String\n<h1>' + route + '</h1>\n@Html.Partial("_Summary", (object)Model)\n' + '\n'.join(rows))
+                          routes += 1
+                      actions.append('}')
+                  controllers.append('} }')
+                  controllers.extend(actions)
+                  controllers.append('}')
+              source = root / 'Application.cs'
+              source.write_text('\n'.join(controllers))
+              assert routes == 5000
+              csc = exe.with_name('csc.exe')
+              dll = site / 'bin' / 'Sample.dll'
+              refs = ['-r:' + str(x) for x in libs.glob('*.dll')]
+              subprocess.run([str(csc), '-nologo', '-target:library','-optimize+', '-out:'+str(dll), '-r:System.Web.dll', *refs, str(source)], check=True)
+              check = root / 'Check.cs'
+              check.write_text("""using System;
+          using System.Linq;
+          using System.Web.Mvc;
+          using System.Web.Routing;
+          class Check {
+              static int Main() {
+                  var routes = new RouteCollection();
+                  foreach (var t in typeof(Sample.WebApplication).Assembly.GetTypes().Where(x => typeof(AreaRegistration).IsAssignableFrom(x))) {
+                      var area = (AreaRegistration)Activator.CreateInstance(t);
+                      area.RegisterArea(new AreaRegistrationContext(area.AreaName, routes));
+                  }
+                  var distinct = routes.OfType<Route>().Select(x => x.Url).Distinct().Count();
+                  Console.WriteLine("Registered routes: " + routes.Count + " distinct URLs: " + distinct);
+                  return distinct == 5000 && routes.Count == 5000 ? 0 : 1;
+              }
+          }""")
+              checker = site / 'bin' / 'Check.exe'
+              subprocess.run([str(csc), '-nologo', '-target:exe','-out:'+str(checker), '-r:System.Web.dll','-r:'+str(dll),*refs,str(check)], check=True)
+              subprocess.run([str(checker)], check=True)
+              checker.unlink()
+              expected = {'/' + v.relative_to(site).as_posix().lower() for v in site.rglob('*.cshtml')}
+              assert len(expected) == 5101
+              print('AREAS',50,'controllers',500,'routes',routes,'views',len(expected),'directories',len({v.parent for v in site.rglob('*.cshtml')}),flush=True)
+              return expected
+
           def run(site, expected, mode, serial):
               extra = ' maxBatchGeneratedFileSize="8192" maxBatchSize="2000"' if mode == 'larger' else ''
               config = '<configuration><system.web><compilation debug="false" targetFramework="4.8"' + extra + '/><httpRuntime targetFramework="4.8"/></system.web></configuration>'
@@ -81,7 +154,7 @@ jobs:
               flags = ['-fixednames'] if mode == 'fixed' else []
               args = [str(exe), '-nologo', '-c', *flags, '-v', '/', '-p', str(site), str(dest)]
               start = time.perf_counter()
-              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=1350)
+              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=720)
               seconds = time.perf_counter() - start
               if result.returncode:
                   print(result.stdout[:4000])
@@ -100,24 +173,44 @@ jobs:
               assert mappings.keys() == expected, list(expected - mappings.keys())[:3]
               return mappings, seconds, len(assemblies)
 
-          views = 3000
-          sites = {}
-          expected = {}
-          for folders in (30,300):
-              sites[folders] = root / f'views{views}-dirs{folders}'
-              expected[folders] = generate(sites[folders], folders, views)
-          check = root / 'warmup'
-          run(check, generate(check, 2, 32), 'warmup', 0)
-          samples = []
-          reference = {}
-          plan = [(30,'default'), (300,'default'), (300,'default'), (30,'default'), (30,'fixed')]
-          for serial, (folders, mode) in enumerate(plan, 1):
-              mapping, duration, count = run(sites[folders], expected[folders], mode, serial)
-              if folders in reference:
-                  assert reference[folders] == mapping
-              reference[folders] = mapping
-              samples.append(dict(views=views, folders=folders, mode=mode, seconds=duration, assemblies=count))
-              print('DETAIL', json.dumps(samples[-1]), flush=True)
-              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as notes:
-                  print(f'* {views} views / {folders} directories / {mode} — {duration:.3f}s, {count} mapped assemblies',file=notes)
-          print('MEASURED',json.dumps(samples),flush=True)
+          site = root / 'app'
+          import sys
+          if len(sys.argv) == 1:
+              expected = generate_areas(site)
+              check = root / 'warmup'
+              run(check, generate(check, 2, 32), 'warmup', 0)
+              (root / 'ready').write_text(json.dumps(sorted(expected)))
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a', encoding='utf-8') as notes:
+                  print('## x64 aspnet_compiler on target 4.8 with MVC 5.3.0\n\n50 areas, 500 controllers, 5,000 registered routes. 5,000 main pages + 50 shared partials + 50 start pages + 1 layout. Only fresh site precompilation is timed.\n\n|Run|Batch settings|Seconds|Mapped views|View assemblies|\n|---|---|---:|---:|---:|',file=notes)
+          else:
+              expected = set(json.loads((root / 'ready').read_text()))
+              serial, mode = int(sys.argv[1]), sys.argv[2]
+              mapping, duration, n = run(site,expected,mode,serial)
+              reference = root / 'expected.json'
+              if serial == 1:
+                  reference.write_text(json.dumps(mapping))
+              assert mapping == json.loads(reference.read_text())
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as notes:
+                  print(f'|{serial}|{mode}|{duration:.3f}|{len(mapping)}|{n}|',file=notes)
+              with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as out:
+                  print(f'timing={duration:.3f}s with {n} view assemblies', file=out)
+              print('AREA_RESULT',json.dumps(dict(mode=mode,serial=serial,seconds=duration,views=len(mapping),assemblies=n)),flush=True)
+          '''
+          Path('area_benchmark.py').write_text(source, encoding='utf-8')
+          exec(compile(source,'area_benchmark.py','exec'))
+      - name: Pass 1 default
+        id: pass1
+        shell: cmd
+        run: python area_benchmark.py 1 default
+      - name: Pass 2 larger, prior run ${{ steps.pass1.outputs.timing }}
+        id: pass2
+        shell: cmd
+        run: python area_benchmark.py 2 larger
+      - name: Pass 3 larger, prior run ${{ steps.pass2.outputs.timing }}
+        id: pass3
+        shell: cmd
+        run: python area_benchmark.py 3 larger
+      - name: Pass 4 default, prior run ${{ steps.pass3.outputs.timing }}
+        id: pass4
+        shell: cmd
+        run: python area_benchmark.py 4 default

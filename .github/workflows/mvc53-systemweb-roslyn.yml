@@ -912,7 +912,8 @@ jobs:
               args=['/nologo','/target:library','/optimize+','/debug-']
               subprocess.run([str(exe.parent/'csc.exe'),*args,'/define:MVC53_BATCH_HOST','/reference:System.Web.dll','/reference:Microsoft.CSharp.dll','/out:BatchHost.dll','MapPathBasedVirtualPathProvider.cs','BatchHost.cs'],cwd=toolsdir,check=True)
               refs=[toolsdir/(x+'.dll') for x in ('Microsoft.CodeAnalysis','Microsoft.CodeAnalysis.CSharp','System.Collections.Immutable','System.Reflection.Metadata')]
-              refs.append(exe.parent/'Facades/netstandard.dll')
+              refs.append(Path(os.environ['ProgramFiles(x86)'])/'Reference Assemblies/Microsoft/Framework/.NETFramework/v4.8/Facades/netstandard.dll')
+              refs.extend(r for r in [toolsdir/'System.Memory.dll',toolsdir/'System.Runtime.CompilerServices.Unsafe.dll'] if r.exists())
               subprocess.run([str(ros/'csc.exe'),*args,*['/reference:'+str(r) for r in refs],'/out:'+str(engine),'Worker.cs'],cwd=toolsdir,check=True)
 
           def forkbuild(app,out,grouped,negative=None):

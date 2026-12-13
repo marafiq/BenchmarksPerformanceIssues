@@ -1,4 +1,4 @@
-name: MVC 5.3 x64 precompile 5000 routes in 50 Areas
+name: MVC 5.3 x64 default vs fixed names on 5000 routes
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -154,7 +154,7 @@ jobs:
               flags = ['-fixednames'] if mode == 'fixed' else []
               args = [str(exe), '-nologo', '-c', *flags, '-v', '/', '-p', str(site), str(dest)]
               start = time.perf_counter()
-              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=720)
+              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=1680)
               seconds = time.perf_counter() - start
               if result.returncode:
                   print(result.stdout[:4000])
@@ -202,15 +202,16 @@ jobs:
         id: pass1
         shell: cmd
         run: python area_benchmark.py 1 default
-      - name: Pass 2 larger, prior run ${{ steps.pass1.outputs.timing }}
+      - name: Pass 2 fixed names, default was ${{ steps.pass1.outputs.timing }}
         id: pass2
         shell: cmd
-        run: python area_benchmark.py 2 larger
-      - name: Pass 3 larger, prior run ${{ steps.pass2.outputs.timing }}
-        id: pass3
-        shell: cmd
-        run: python area_benchmark.py 3 larger
-      - name: Pass 4 default, prior run ${{ steps.pass3.outputs.timing }}
-        id: pass4
-        shell: cmd
-        run: python area_benchmark.py 4 default
+        run: python area_benchmark.py 2 fixed
+      - name: Record default and fixed-name timings
+        shell: python
+        env:
+          BASELINE: ${{ steps.pass1.outputs.timing }}
+          FIXED: ${{ steps.pass2.outputs.timing }}
+        run: |
+          import os
+          print('Default', os.environ['BASELINE'])
+          print('Fixed names', os.environ['FIXED'])

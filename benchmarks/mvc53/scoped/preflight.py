@@ -4,13 +4,18 @@ from pathlib import Path
 
 here=Path(__file__).resolve().parent
 merging=False
+sharing=False
 merger=runpy.run_path(str(here/'merge_tools.py'))
 p=(here/'benchmark.py').read_text()
 original=(here.parent/'systemweb/benchmark.py').read_text()
 def funcs(text):
     return {n.name:n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef)}
 f=funcs(p)
-for name in ('generate','restore_and_build','check_build','digest','metadata'):
+canonical=p.replace('def check_build(out,expected,work,cache=None):','def check_build(out,expected,work):').replace(
+    '        element = XML.parse(f).getroot()\n        if cache is not None:\n            cache[f.name]=element\n        m = element.attrib',
+    '        m = XML.parse(f).getroot().attrib')
+assert ast.dump(funcs(canonical)['check_build'])==ast.dump(funcs(original)['check_build'])
+for name in ('generate','restore_and_build','digest','metadata'):
     assert ast.dump(f[name])==ast.dump(funcs(original)[name]),name
 for name in ['put','digest','generate','check_build','compare']:
     exec(compile(ast.Module(body=[f[name]],type_ignores=[]),name,'exec'))
@@ -28,7 +33,7 @@ def must_reject(call):
 def between(text, a, b):
     return text.split(a,1)[1].split(b,1)[0]
 
-for a,b in [('private sealed class Request','public int CompareAll'),('foreach (string token','throw new Exception("Model or view mismatch " + url);'),('public int Check(string catalog)','    csc = exe.with_name')]:
+for a,b in [('private sealed class Request','public int CompareAll'),('foreach (string token','throw new Exception("Model or view mismatch " + url);'),('public int Check(string catalog)','    runner = root')]:
     assert between(p,a,b)==between(original,a,b)
 for cases in (2,13):
     controllers=10 if cases==13 else 1
@@ -84,24 +89,35 @@ for cases in (2,13):
             put(dest/'App_global.asax.compiled','<preserve virtualPath="/global.asax" assembly="App_global.asax" type="ASP.global_asax"/>')
             (dest/'Sample.dll').touch()
             (dest/'App_global.asax.dll').touch()
-            plan=merger['prepare_catalog'](out)
+            cache={} if label=='C' else None
+            assert check_build(out,set(views),work,cache)==len(groups)
+            plan=merger['prepare_catalog'](out,cache)
             assert len(plan[0])==len(groups)
             assert len(plan[0])+len(plan[1])==len(views)
             native_inputs=list(dest.glob('*.compiled'))
             names=[XML.parse(f).getroot().get('assembly').lower() for f in native_inputs]
             assert len(names)==len(groups)+1==len(set(names))
             assert set(names)=={f.stem.lower() for f in dest.glob('App_*.dll')}
-            for file in dest.glob('App_*.dll'):
-                file.unlink()
-            for file in native_inputs:
-                m=XML.parse(file).getroot()
-                m.set('assembly','BenchmarkViews')
-                XML.ElementTree(m).write(file)
-            (dest/'BenchmarkViews.dll').touch()
-            merger['finish_catalog'](out,*plan)
+            sdk_name='BenchmarkViews, Version=0.0.0.0' if cases==2 and label=='C' else 'BenchmarkViews'
+            def fake_merge():
+                for file in list(dest.glob('App_*.dll')):
+                    file.unlink()
+                for file in native_inputs:
+                    m=XML.parse(file).getroot()
+                    m.set('assembly',sdk_name)
+                    XML.ElementTree(m).write(file)
+                (dest/'BenchmarkViews.dll').touch()
+                return {}
+            if cache is not None:
+                result=merger['overlap_catalog'](out,*plan,fake_merge)
+                assert result['overlappedMappings']==(len(plan[1]) if cases==13 else 0)
+                assert not (work/'pending-mappings').exists()
+            else:
+                fake_merge()
+                merger['finish_catalog'](out,*plan)
             for file in dest.glob('*.compiled'):
                 orig=XML.parse(work/'before-merge-bin'/file.name).getroot()
-                orig.set('assembly','BenchmarkViews')
+                orig.set('assembly',sdk_name)
                 assert orig.attrib==XML.parse(file).getroot().attrib
             def test_merge():
                 return merger['inspect_merged'](out,set(views),work,{'bin/Sample.dll':'hash'})
@@ -128,12 +144,17 @@ for cases in (2,13):
             compare()
             merging=True
             compare()
-            merging=False
+            sharing=True
+            must_reject(compare)
+            for filename in ('report.json','groups.json'):
+                (root/'A'/filename).write_bytes((root/'C'/filename).read_bytes())
+            compare()
             manifest=root/'C/groups.json'
             parts=json.loads(manifest.read_text())
             parts[0][0],parts[1][0]=parts[1][0],parts[0][0]
             put(manifest,json.dumps(sorted(sorted(g) for g in parts)))
             must_reject(compare)
+            sharing=merging=False
         else:
             must_reject(compare)
 print('PASS. Local inventory and failure detection only.')

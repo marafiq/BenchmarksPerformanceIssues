@@ -8,13 +8,14 @@ if sys.argv[1:2]!=['--step']:
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--quick',action='store_true')
     parser.add_argument('--merge',action='store_true',help='Merge all ASP.NET output before creating the ZIP')
+    parser.add_argument('--shared',action='store_true',help='Compare scoped builds with and without output sharing, both merged')
     args=parser.parse_args()
     if os.name!='nt' or sys.version_info<(3,11):
         parser.error('Use Python 3.11 or newer on Windows')
     dest=Path(tempfile.mkdtemp(prefix='mvc53-'))
     print('Results and packages',dest,flush=True)
     order='CA'
-    env=dict(os.environ,ORDER=order,MERGE_OUTPUT=str(int(args.merge)),GROUPS_COUNT='2' if args.quick else '13',RUNNER_TEMP=str(dest),
+    env=dict(os.environ,ORDER=order,MERGE_OUTPUT=str(int(args.merge or args.shared)),SHARED_WRITES=str(int(args.shared)),GROUPS_COUNT='2' if args.quick else '13',RUNNER_TEMP=str(dest),
              GITHUB_STEP_SUMMARY=str(dest/'results.md'),GITHUB_OUTPUT=str(dest/'steps.txt'))
     for step in [[],*[[str(i)] for i in range(len(order))],['compare']]:
         subprocess.run([sys.executable,'-I',str(Path(__file__).resolve()),'--step',*step],env=env,check=True)
@@ -246,6 +247,17 @@ public sealed class ProbeHost : MarshalByRefObject {
             Console.WriteLine("Global.asax " + application.FullName + " in " + assembly);
             if (!String.Equals(assembly,"BenchmarkViews",StringComparison.OrdinalIgnoreCase))
                 throw new Exception("Global.asax was not merged");
+            if (Environment.GetEnvironmentVariable("SHARED_WRITES") == "1") {
+                int helpers = 0;
+                foreach (Type t in application.Assembly.GetTypes())
+                    if (t.GetMethod("__MvcSharedWrites", System.Reflection.BindingFlags.Static |
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly) != null)
+                        helpers++;
+                Console.WriteLine("Shared write methods " + helpers);
+                bool expected = Environment.GetEnvironmentVariable("EXPECT_POOL") == "1";
+                if (expected != (helpers != 0) || helpers >= urls.Length)
+                    throw new Exception("Unexpected number of shared write methods " + helpers);
+            }
         }
         verify(0);
         System.Threading.Tasks.Parallel.For(1, urls.Length,
@@ -281,10 +293,15 @@ class Probe {
     static int Main(string[] args) {
         var host = (ProbeHost)ApplicationHost.CreateApplicationHost(
             typeof(ProbeHost), "/", Path.GetFullPath(args[0]) + Path.DirectorySeparatorChar);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         int n = host.Check(args[1]);
+        Console.WriteLine("Type resolution ms " + watch.ElapsedMilliseconds);
         Console.WriteLine("Resolved " + n + " precompiled types");
         if (n != Int32.Parse(args[2])) return 1;
-        return host.CompareAll(args[3],args[4]) == Int32.Parse(args[5]) ? 0 : 2;
+        watch.Restart();
+        int rendered = host.CompareAll(args[3],args[4]);
+        Console.WriteLine("Render checks ms " + watch.ElapsedMilliseconds);
+        return rendered == Int32.Parse(args[5]) ? 0 : 2;
     }
 }""")
     csc = exe.with_name('csc.exe')
@@ -297,6 +314,9 @@ class Probe {
 
 toolsdir=root/'tools'
 merging=os.environ.get('MERGE_OUTPUT','0')=='1'
+sharing=os.environ.get('SHARED_WRITES','0')=='1'
+assert not sharing or merging
+modes={'A':'scopes','C':'shared'} if sharing else {'A':'folders','C':'scopes'}
 if merging:
     import runpy
     merger=runpy.run_path(str(Path(__file__).with_name('merge_tools.py')))
@@ -307,13 +327,13 @@ def catalog(work):
 def setup_fork():
     import runpy
     tool=runpy.run_path(str(Path(__file__).with_name('build.py')))
-    tool['compile_tools'](toolsdir,msbuild,exe.parent/'csc.exe')
+    tool['compile_tools'](toolsdir,msbuild,exe.parent/'csc.exe',libs if sharing else None)
     if merging:
         merger['prepare'](toolsdir,msbuild)
 
 def forkbuild(app,out,label,negative=None):
     t=clock()
-    mode={'A':'folders','C':'scopes'}[label]
+    mode=modes[label]
     compiler=toolsdir/mode/'bin/Release/MvcCleanCompiler.exe'
     r=subprocess.run([str(compiler),'-jobs','4','-nologo','-errorstack','-c','-v','/','-p',str(app),str(out)],
                      stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',timeout=900)
@@ -345,11 +365,14 @@ def restore_and_build(work):
         assert digest(dll)==digest(app/'bin'/dll.name)
     return app
 
-def check_build(out,expected,work):
+def check_build(out,expected,work,cache=None):
     assert XML.parse(out/'PrecompiledApp.config').getroot().get('updatable')=='false'
     table, assemblies, rows = {},set(),[]
     for f in (out/'bin').glob('*.compiled'):
-        m = XML.parse(f).getroot().attrib
+        element = XML.parse(f).getroot()
+        if cache is not None:
+            cache[f.name]=element
+        m = element.attrib
         k = m.get('virtualPath','').lower()
         if k.endswith('.cshtml'):
             assert k not in table and m['type']
@@ -384,11 +407,13 @@ def build(label):
     if merging:
         manifest={'/'+f.relative_to(app).as_posix().lower() for f in app.rglob('*.cshtml')}
         assert len(manifest)==count*2+cases*13+4
-        before=check_build(out,manifest,work)
-        required=cases*(1+4*(controllers+2))+3 if label=='A' else cases*5+1
+        cache={} if sharing and label=='C' else None
+        before=check_build(out,manifest,work,cache)
+        required=cases*(1+4*(controllers+2))+3 if modes[label]=='folders' else cases*5+1
         assert before==required,(before,required)
         print('BEFORE_MERGE',label,round(precompiled-compiled,3),'seconds',before,'view DLLs',len(manifest),'paths',flush=True)
-        merge_report=merger['run'](toolsdir,out)
+        merge_report=merger['run'](toolsdir,out,cache)
+        del cache
     merged=clock() if merging else precompiled
     path = work/'release.zip'
     with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
@@ -397,7 +422,7 @@ def build(label):
                 z.write(f, f.relative_to(out).as_posix())
     sha = digest(path)
     packaged = clock()
-    report = dict(label=label,compiler={'A':'parallel-directories','C':'parallel-configurations'}[label],processes=proc,release=compiled-start,views=precompiled-compiled,zip=packaged-merged,toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
+    report = dict(label=label,compiler=modes[label],processes=proc,release=compiled-start,views=precompiled-compiled,zip=packaged-merged,toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
     merge_seconds=merge_report['seconds'] if merging else 0.0
     report.update(merge=merge_seconds,preMergeChecks=merged-precompiled-merge_seconds,mergeTool=merge_report)
     print('RAW',json.dumps(report),flush=True)
@@ -423,7 +448,8 @@ def build(label):
             assert digest(extracted/k)==d,k
     shutil.copy2(root/'ProbeHost.dll',extracted/'bin/ProbeHost.dll')
     ready = clock()
-    subprocess.run([str(probe),str(extracted),str(catalog(work)),str(len(expected)),str(root/'urls.txt'),str(work/'responses.txt'),str(count)],check=True,timeout=1100)
+    env=dict(os.environ,EXPECT_POOL='1' if modes[label]=='shared' else '0')
+    subprocess.run([str(probe),str(extracted),str(catalog(work)),str(len(expected)),str(root/'urls.txt'),str(work/'responses.txt'),str(count)],check=True,timeout=1100,env=env)
     end = clock()
     report.update(packageChecks=ready-packaged,render=end-ready,total=end-start)
     print('TIMED',json.dumps(report),flush=True)
@@ -456,6 +482,12 @@ def negative_controls():
     assert r.returncode and 'MissingTypedMember' in r.stdout+r.stderr,(r.stdout+r.stderr)[:1400]
     for label in 'AC':
         forkbuild(src,root/('bad-'+label),label,'MissingTypedMember')
+    if sharing:
+        template='@model Bench.Row\n' + '<span>@Model.Name</span>\n'*40
+        put(src/base/'Section09/Valid.cshtml',template)
+        put(src/base/'Section09/_DetailPage09.cshtml',template.replace('Model.Name','Model.MissingSharedMember',1))
+        for label in 'AC':
+            forkbuild(src,root/('shared-bad-'+label),label,'MissingSharedMember')
     put(src/base/'Section09/Web.config','<configuration/>')
     forkbuild(src,root/'unsupported','C','Unsupported file or configuration boundary')
     emit('\nExtra checks outside timing passed. Every compiler rejected an invalid model member. A missing partial mapping failed a fresh lookup. Grouping rejected a nested configuration.')
@@ -476,16 +508,25 @@ def compare():
         assert results[0]['mergeTool']['toolHash']==results[1]['mergeTool']['toolHash']
         assert [r['mergedDlls'] for r in results]==[1,1]
         emit('\nEach ZIP contains one generated BenchmarkViews.dll. Both used the same SDK merger and matched the pre-merge paths and types.')
-    assert results[0]['dlls']==cases*(1+4*(controllers+2))+3
+    if sharing:
+        assert (a/'groups.json').read_bytes()==(c/'groups.json').read_bytes()
+        assert results[0]['dlls']==cases*5+1
+    else:
+        assert results[0]['dlls']==cases*(1+4*(controllers+2))+3
     assert results[1]['dlls']==cases*5+1
-    for d,split in ((a,lambda p:p.rsplit('/',1)[0]),(c,lambda p:p.split('/views/')[0])):
+    for d in (a,c):
+        split=(lambda p:p.rsplit('/',1)[0]) if d==a and not sharing else (lambda p:p.split('/views/')[0])
         expected={}
         for path in json.loads((d/'types.json').read_text()):
             expected.setdefault(split(path),[]).append(path)
         assert sorted(sorted(paths) for paths in expected.values())==json.loads((d/'groups.json').read_text()),d
     for k in (['views','merge','toZIP','total'] if merging else ['views','toZIP','total']):
         x,z=(r[k] for r in results)
-        emit(f'\n{k} ratio directory / scope {x/z:.3f}x. Difference {x-z:.3f} seconds.')
+        pair='scoped / shared' if sharing else 'directory / scope'
+        emit(f'\n{k} ratio {pair} {x/z:.3f}x. Difference {x-z:.3f} seconds.')
+    if sharing:
+        target=results[0]['total']/100
+        emit(f'\n100x verified target {target:.3f}s. Candidate {results[1]["total"]:.3f}s. Target met {results[1]["total"]<=target}.')
 
 if not __debug__:
     raise RuntimeError('Checks must be enabled')
@@ -496,7 +537,8 @@ if len(sys.argv)==1:
     put(root/'ready','generated')
     print('Inputs',count,'routes',2*count+cases*13+4,'views','MSBuild',msbuild,flush=True)
     packaging='Both check the input mappings, run aspnet_merge -o BenchmarkViews, compress the complete merged output and hash the ZIP.' if merging else 'Both compress the complete unmerged output and hash the ZIP.'
-    emit(f'## Clean builds of {count} MVC routes with {cases*4} Areas\n\nA uses the previous four-worker compiler with one batch per directory. C schedules complete Views configurations across four workers and groups their Razor inputs. Both use the installed Framework C# compiler and identical concurrent checks on the same machine. Compiler tool build and package downloads happen before timing. All begin by copying the same source and local dependencies, rebuilding C# using MSBuild Release for .NET Framework 4.8 with no compiler server, and precompiling every Razor file. {packaging} All then extract it, check every mapping, add only the test host to the extracted copy, resolve every view through System.Web and render every route. The generator, test host compilation and initial NuGet downloads are outside the timers. No precompiled inputs or incremental steps. All durations in seconds.\n\n|Path|View DLLs before|Generated assembly count after merge or view DLLs if unmerged|Stage and C#|Views incl assembly|Check before merge|Merge|Compress and hash|To ZIP|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+    methods=('A uses four workers grouping views by configuration. C uses the same grouping and shares repeated Razor writes within each assembly, preparing additional mappings during the SDK merge.' if sharing else 'A uses the previous four-worker compiler with one batch per directory. C schedules complete Views configurations across four workers and groups their Razor inputs.')
+    emit(f'## Clean builds of {count} MVC routes with {cases*4} Areas\n\n{methods} Both use the installed Framework C# compiler and identical concurrent checks on the same machine. Compiler tool build and package downloads happen before timing. All begin by copying the same source and local dependencies, rebuilding C# using MSBuild Release for .NET Framework 4.8 with no compiler server, and precompiling every Razor file. {packaging} All then extract it, check every mapping, add only the test host to the extracted copy, resolve every view through System.Web and render every route. The generator, test host compilation and initial NuGet downloads are outside the timers. No precompiled inputs or incremental steps. All durations in seconds.\n\n|Path|View DLLs before|Generated assembly count after merge or view DLLs if unmerged|Stage and C#|Views incl assembly|Check before merge|Merge|Compress and hash|To ZIP|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
 elif sys.argv[1]=='compare':
     negative_controls()
     compare()

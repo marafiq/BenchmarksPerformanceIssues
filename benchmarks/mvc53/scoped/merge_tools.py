@@ -56,7 +56,7 @@ def prepare(tools,msbuild):
     print('MERGE_TOOL',json.dumps(details),flush=True)
     (folder/'tool.json').write_text(json.dumps(details))
 
-def prepare_catalog(out):
+def prepare_catalog(out,cache=None):
     original=out.parent/'before-merge-bin'
     binary=out/'bin'
     binary.rename(original)
@@ -64,18 +64,24 @@ def prepare_catalog(out):
     representatives={}
     deferred=[]
     folders={}
+    available={p.name.lower() for p in original.glob("*.dll") if p.is_file()} if cache is not None else None
     for f in sorted(original.iterdir()):
         if f.is_dir():
             shutil.copytree(f,binary/f.name)
             continue
         if f.suffix.lower()=='.compiled':
-            data=f.read_bytes()
-            info=XML.fromstring(data).attrib
+            if cache is None:
+                data=f.read_bytes()
+                info=XML.fromstring(data).attrib
+            else:
+                data=cache[f.name]
+                info=data.attrib
             path=info.get('virtualPath','').lower()
             if path.endswith('.cshtml'):
                 name=info['assembly']
                 key=name.lower()
-                assert key.startswith('app_web_') and (original/(name+'.dll')).is_file()
+                assert key.startswith('app_web_')
+                assert (key+'.dll' in available if cache is not None else (original/(name+'.dll')).is_file())
                 folders.setdefault(key,set()).add(path.rsplit('/',1)[0])
                 if key in representatives:
                     deferred.append((f.name,key,data))
@@ -88,7 +94,7 @@ def prepare_catalog(out):
           sum(len(v)>1 for v in folders.values()),'DLLs spanning several folders',flush=True)
     return representatives,deferred
 
-def finish_catalog(out,representatives,deferred):
+def sdk_names(out,representatives):
     binary=out/'bin'
     merged={}
     for key,(filename,path,typename) in representatives.items():
@@ -96,19 +102,58 @@ def finish_catalog(out,representatives,deferred):
         assert info['virtualPath']==path and info['type']==typename
         assert info['assembly'].split(',')[0].lower()==NAME.lower()
         merged[key]=info['assembly']
-    for filename,key,data in deferred:
-        tree=XML.fromstring(data)
-        assert tree.get('assembly').lower()==key
-        tree.set('assembly',merged[key])
-        with (binary/filename).open('xb') as stream:
-            XML.ElementTree(tree).write(stream,encoding='utf-8',xml_declaration=True)
-    assert {f.name for f in binary.glob('*.compiled')}=={f.name for f in (out.parent/'before-merge-bin').glob('*.compiled')}
+    return merged
 
-def run(tools,out):
+def write_catalog(binary,deferred,merged):
+    for filename,key,data in deferred:
+        tree=XML.fromstring(data) if isinstance(data,bytes) else data
+        assert tree.get('assembly').lower()==key
+        old=tree.get('assembly')
+        tree.set('assembly',merged[key])
+        try:
+            with (binary/filename).open('xb') as stream:
+                XML.ElementTree(tree).write(stream,encoding='utf-8',xml_declaration=True)
+        finally:
+            tree.set('assembly',old)
+
+def check_files(out):
+    assert {f.name for f in (out/'bin').glob('*.compiled')}=={f.name for f in (out.parent/'before-merge-bin').glob('*.compiled')}
+
+def finish_catalog(out,representatives,deferred):
+    write_catalog(out/'bin',deferred,sdk_names(out,representatives))
+    check_files(out)
+
+def overlap_catalog(out,representatives,deferred,invoke):
+    from concurrent.futures import ThreadPoolExecutor
+    staging=out.parent/'pending-mappings'
+    staging.mkdir()
+    predicted={key:NAME for key in representatives}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        task=executor.submit(write_catalog,staging,deferred,predicted)
+        result=invoke()
+        task.result()
+    actual=sdk_names(out,representatives)
+    if actual!=predicted:
+        shutil.rmtree(staging)
+        write_catalog(out/'bin',deferred,actual)
+    else:
+        for item in list((out/'bin').iterdir()):
+            assert not (staging/item.name).exists()
+            item.rename(staging/item.name)
+        (out/'bin').rmdir()
+        staging.rename(out/'bin')
+    check_files(out)
+    result['overlappedMappings']=len(deferred) if actual==predicted else 0
+    return result
+
+def run(tools,out,cache=None):
     start=time.perf_counter()
-    representatives,deferred=prepare_catalog(out)
-    result=invoke_sdk(tools,out)
-    finish_catalog(out,representatives,deferred)
+    representatives,deferred=prepare_catalog(out,cache)
+    if cache is None:
+        result=invoke_sdk(tools,out)
+        finish_catalog(out,representatives,deferred)
+    else:
+        result=overlap_catalog(out,representatives,deferred,lambda:invoke_sdk(tools,out))
     result['sdkSeconds']=result['seconds']
     result['seconds']=time.perf_counter()-start
     result['viewAssemblies']=len(representatives)

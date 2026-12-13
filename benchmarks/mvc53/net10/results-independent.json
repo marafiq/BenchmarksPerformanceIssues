@@ -1,0 +1,107 @@
+{
+  "run": "https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49084319287/job/150986155681",
+  "commit": "db21134c660b6fffb8aedbf64037ba68418ca802",
+  "order": [
+    "candidate",
+    "control"
+  ],
+  "units": "seconds unless otherwise specified",
+  "site": {
+    "areas": 52,
+    "routes": 5200,
+    "views": 10573
+  },
+  "targetFramework": "4.8",
+  "mvc": "5.3.0",
+  "preflight": [
+    "STOCK_PARITY member exact System.Web responses, MVC base and 3 static assets",
+    "STOCK_REQUIRED CallerTest.dll declares CallerFilePathAttribute",
+    "STOCK_FALLBACK x64 aspnet_compiler and SDK merge 40 views",
+    "STOCK_PARITY location exact System.Web responses, MVC base and 3 static assets"
+  ],
+  "candidate": {
+    "label": "C",
+    "compiler": "net10",
+    "release": 4.3812699999998586,
+    "combined": 75.36144850000005,
+    "sourceMerge": {
+      "views": 10573,
+      "groups": 10573,
+      "units": 10574,
+      "imageBytes": 36764672,
+      "independent": 10573
+    },
+    "zipReady": 79.74271849999991,
+    "archiveChecks": 1.6636651000001166,
+    "hashSeconds": 0.006194399999913003,
+    "toZIP": 81.41257799999994,
+    "zipBytes": 7936840,
+    "sha256": "7c2c5eaacd77e9964f0388d35ec4e27bd342f4e7a1fcd88b38496cbf27bbd97a",
+    "files": 10573,
+    "dlls": 1,
+    "mergedDlls": 1,
+    "packageChecks": 13.704950399999916,
+    "render": 74.65739100000019,
+    "total": 169.77491940000004
+  },
+  "control": {
+    "label": "A",
+    "compiler": "shared",
+    "processes": [
+      41.68090429999984
+    ],
+    "release": 4.7779573000000255,
+    "views": 41.680919700000004,
+    "zip": 6.589473999999882,
+    "zipReady": 66.41644650000012,
+    "hashSeconds": 0.00665749999984655,
+    "toZIP": 66.42310399999997,
+    "zipBytes": 8447045,
+    "sha256": "455f7e33ab05bcc07282d15d02f6f8dfbfaf1dac5388c1c756a9f8191b19de54",
+    "merge": 9.565777399999888,
+    "preMergeChecks": 3.808975600000167,
+    "mergeTool": {
+      "seconds": 9.565777399999888,
+      "returncode": 0,
+      "bits": 32,
+      "peakMiB": 580.1,
+      "toolHash": "1af5ac5154b2dc8c3af61429ec3bd947d91a0592cfe357a251fa69bfaee9c6a1",
+      "overlappedMappings": 10507,
+      "sdkSeconds": 8.87975960000017,
+      "viewAssemblies": 66,
+      "viewMappings": 10573
+    },
+    "files": 10573,
+    "dlls": 66,
+    "mergedDlls": 1,
+    "packageChecks": 13.547009500000058,
+    "render": 34.79100289999997,
+    "total": 114.76111639999999
+  },
+  "zipSpeedup": 0.8328841523003783,
+  "verifiedSpeedup": 0.675960364496571,
+  "target": 0.6641644650000011,
+  "met": false,
+  "responseListSHA256": "df998d686b56380be751e53d76783a98f897af84a3b1d9b13b9db27da74f1d17",
+  "orderedRenderSeconds": [
+    70.298,
+    30.519
+  ],
+  "compilerSeconds": {
+    "scan": 0.15,
+    "razor": 19.488,
+    "combine": 0.005,
+    "wait": 0.001,
+    "bindSetup": 0.032,
+    "roslyn": 59.713,
+    "contentConcurrent": 0.556,
+    "publish": 0.158,
+    "total": 79.547
+  },
+  "sdk": "Using SDK 10.0.405",
+  "framework": "Compiler C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\aspnet_compiler.exe Windows 10.0.20348 framework release 533509 logical CPUs 4",
+  "orderedDllHashes": [
+    "43e4986d853b7bb6d1ae6dde2cf8695664a002ddb24ed5f234fce5e8192277b5",
+    "de08e8dbbf0954bb302fe0493c815389683b035c8aee924a416c3dc6948d80ad"
+  ]
+}

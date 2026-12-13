@@ -1,4 +1,35 @@
-# Windows clean-build results
+# Independent MVC 5.3 views on Windows
+
+**Keep the existing production build.** The independent-page compiler passed the synthetic correctness tests and took 20.1% longer to create the deployment ZIP. The earlier 22.55× result came from a version that changed caller identity. It fails the behavior requirement.
+
+[Passing Windows run](https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49084319287/job/150986155681) · [Tested code](https://github.com/marafiq/BenchmarksPerformanceIssues/tree/db21134c660b6fffb8aedbf64037ba68418ca802/benchmarks/mvc53/net10) · [Recorded measurements](results-independent.json)
+
+## Measured times
+
+The candidate ran first on the same four-logical-CPU Windows Server 2022 runner as the control. Both used fresh Release MSBuild outputs and packaged one generated assembly for all views and Global.asax. The control is the previous four-worker compiler with shared writes and the SDK merger. The candidate had one independently generated Execute method per view, one Roslyn compilation and no fallback on the timed site.
+
+| Elapsed from clean start | Control | Candidate |
+| --- | ---: | ---: |
+| **Deployment ZIP ready** | **66.416 s** | **79.743 s** |
+| After archive checks and hashing | 66.423 s | 81.413 s |
+| After extraction and inspection | 79.970 s | 95.118 s |
+| With runtime verification | 114.761 s | 169.775 s |
+
+The candidate took 13.326 seconds longer through ZIP. The 100× goal was 0.664 seconds. The largest candidate costs were 59.713 seconds in Roslyn emission and 19.488 seconds in Razor generation and C# parsing. The application rebuild and dependency checks finished at 4.381 seconds, overlapping Razor processing. The control included 3.809 seconds preparing and checking its mappings and 9.566 seconds in its merge adapter including the SDK process.
+
+The HTTP render checks took 70.298 seconds for the candidate and 30.519 seconds for the control. These times include first use and validation. They do not establish steady-state latency. The independent DLL was 36,764,672 bytes and the control DLL was 10,457,088 bytes. These observations come from one paired run.
+
+## Correctness evidence
+
+Both hosts resolved all 10,573 paths. All 5,200 registered routes across 52 areas matched on status, content type and HTML. Input hashes, static bytes, dependencies, mapping filenames, virtual paths and CLR names matched. The two builds rejected a missing mapping, two invalid model member cases and an unsupported nested configuration. The response-list SHA-256 was `df998d686b56380be751e53d76783a98f897af84a3b1d9b13b9db27da74f1d17`.
+
+The Windows preflight compiled 40 duplicate views independently, inspected each declared Execute method and compared two complete rendered responses against the installed x64 aspnet_compiler. Each view reported Execute to the caller helper and retained its MVC base type. CSS, JavaScript and binary content matched their source bytes.
+
+The [first Windows preflight](https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49083890537/job/150984794867) exposed a separate difference. The installed compiler reported a temporary generated filename and line 63 where independent compilation reported the Razor file and line 4. The Windows driver now falls back to the original compiler and SDK merge for assemblies declaring these location attributes. The standalone compiler refuses the build with exit 42. In the passing fallback test, two complete responses matched before and after merging the same Microsoft-compiled output, including its generated filename and line number. This comparison avoids comparing random filenames across unrelated compiler invocations.
+
+The 5,200-route test used the existing optimized control. Direct comparison against the installed Microsoft compiler covered the focused regression fixture. These tests cannot guarantee every MVC application or hosting configuration. See [scope and test commands](README.md).
+
+## Retired experiments
 
 The timing records below describe retired prototypes. The shared body optimization changed CallerMemberName when a second identical page was added. It also generated different base classes and the packager refused Content/site.css. The previous numbers cannot be applied to independent page compilation.
 

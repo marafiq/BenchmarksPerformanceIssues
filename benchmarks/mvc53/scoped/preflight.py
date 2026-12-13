@@ -1,8 +1,10 @@
 """Local structural tests. Requires the benchmark sources. Does not invoke a compiler."""
-import ast, hashlib, json, os, tempfile, xml.etree.ElementTree as XML
+import runpy, ast, hashlib, json, os, tempfile, xml.etree.ElementTree as XML
 from pathlib import Path
 
 here=Path(__file__).resolve().parent
+merging=False
+merger=runpy.run_path(str(here/'merge_tools.py'))
 p=(here/'benchmark.py').read_text()
 original=(here.parent/'systemweb/benchmark.py').read_text()
 def funcs(text):
@@ -75,10 +77,45 @@ for cases in (2,13):
                 put(work/name,'{}')
             put(work/'responses.txt','sample\n'*count)
             put(work/'report.json',json.dumps(dict(dlls=len(groups),views=1,toZIP=2,total=3)))
+            intact=(dest/'0.compiled').read_bytes()
             (dest/'0.compiled').unlink()
             must_reject(lambda:check_build(out,set(views),work))
+            (dest/'0.compiled').write_bytes(intact)
+            for file in dest.glob('App_Web_*.dll'):
+                file.unlink()
+            for file in list(dest.glob('*.compiled')):
+                m=XML.parse(file).getroot()
+                m.set('assembly','BenchmarkViews')
+                XML.ElementTree(m).write(file)
+            put(dest/'App_global.asax.compiled','<preserve virtualPath="/Global.asax" assembly="BenchmarkViews" type="ASP.global_asax"/>')
+            (dest/'BenchmarkViews.dll').touch()
+            (dest/'Sample.dll').touch()
+            def test_merge():
+                return merger['inspect_merged'](out,set(views),work,{'bin/Sample.dll':'hash'})
+            assert test_merge()==1
+            (dest/'App_Web_remnant.dll').touch()
+            must_reject(test_merge)
+            (dest/'App_Web_remnant.dll').unlink()
+            if cases==2:
+                mapping=dest/'0.compiled'
+                merged=mapping.read_bytes()
+                mapping.write_bytes(intact)
+                must_reject(test_merge)
+                mapping.unlink()
+                must_reject(test_merge)
+                mapping.write_bytes(merged)
+                bad=XML.parse(mapping).getroot()
+                bad.set('type','WrongType')
+                XML.ElementTree(bad).write(mapping)
+                must_reject(test_merge)
+                mapping.write_bytes(merged)
+                assert test_merge()==1
+            put(work/'report.json',json.dumps(dict(dlls=len(groups),views=1,toZIP=2,total=3,merge=1,mergeTool=dict(toolHash='test'),mergedDlls=1)))
         if cases==2:
             compare()
+            merging=True
+            compare()
+            merging=False
             manifest=root/'C/groups.json'
             parts=json.loads(manifest.read_text())
             parts[0][0],parts[1][0]=parts[1][0],parts[0][0]

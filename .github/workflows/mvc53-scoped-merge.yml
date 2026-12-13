@@ -1,0 +1,34 @@
+name: MVC 5.3 clean builds merged to one assembly
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-scoped-merge.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: cmd
+        working-directory: benchmarks/mvc53/scoped
+    env:
+      MERGE_OUTPUT: '1'
+      GROUPS_COUNT: '13'
+      ORDER: 'CA'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: benchmarks/mvc53
+      - name: Build tools and generate 5200 routes
+        run: python -I benchmark.py --step
+      - name: Compile by configuration, merge and verify
+        id: scopes
+        run: python -I benchmark.py --step 0
+      - name: Compile by directory, merge and verify, previous ${{ steps.scopes.outputs.timing }}
+        id: folders
+        run: python -I benchmark.py --step 1
+      - name: Compare all responses and test failures, previous ${{ steps.folders.outputs.timing }}
+        run: python -I benchmark.py --step compare

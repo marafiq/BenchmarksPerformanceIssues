@@ -10,6 +10,14 @@ py -3.12 benchmark.py
 
 The default is one pair, C first. The command prints the fresh temporary folder containing reports, JSON timing records, ZIPs, extracted copies and per-route response hashes. The --quick option reduces the fixture to 80 routes. Use preflight.py for a separate local check of the fixture inventory and mapping validation with artificial data. Only benchmark.py runs real builds and System.Web.
 
+## Single merged assembly
+
+Run `py -3.12 benchmark.py --merge` from this folder for the full paired benchmark including the SDK merge. The separate merged workflow uses this mode. Both builds call `aspnet_merge.exe <site> -o BenchmarkViews -nologo`. The final generated assembly is BenchmarkViews.dll. The input application assembly and MVC dependencies must retain their original bytes.
+
+Before packaging, the timer includes the original view DLL and mapping checks, the SDK merge and the creation and hashing of a ZIP. After extraction, the checks require exactly one additional DLL and validate every merged mapping against its pre-merge CLR type. Both copies must resolve all views and Global.asax from BenchmarkViews.dll and reproduce the original response digest. Both must fail a fresh lookup after removal of a partial mapping. The cross-build comparison and intentional faults run after both timers.
+
+The tool selector prefers an x64 SDK executable. For a 32-bit SDK binary without the large-address flag, setup uses Visual Studio EDITBIN /LARGEADDRESSAWARE on a temporary copy. This requires the Visual Studio C++ tools. The SDK installation stays unchanged. The job records the installed and selected hashes, runtime process bitness and peak working set. The same selected binary must serve both builds. The tool stays outside both deployed ZIPs. No signing or deployment is part of this test.
+
 ## Measurement
 
 C schedules 66 complete Views trees across four clean worker processes. Their System.Web virtual directory provider exposes original virtual files together for compilation. The provider is installed in temporary worker inputs only. The original Web.config is restored and the provider is removed before publishing the output. A schedules the original 640 directories across four workers. Each worker also compiles Global.asax. The final layout of the generated view assemblies differs.

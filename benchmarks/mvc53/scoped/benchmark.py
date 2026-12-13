@@ -7,13 +7,14 @@ if sys.argv[1:2]!=['--step']:
     from pathlib import Path
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--quick',action='store_true')
+    parser.add_argument('--merge',action='store_true',help='Merge all ASP.NET output before creating the ZIP')
     args=parser.parse_args()
     if os.name!='nt' or sys.version_info<(3,11):
         parser.error('Use Python 3.11 or newer on Windows')
     dest=Path(tempfile.mkdtemp(prefix='mvc53-'))
     print('Results and packages',dest,flush=True)
     order='CA'
-    env=dict(os.environ,ORDER=order,GROUPS_COUNT='2' if args.quick else '13',RUNNER_TEMP=str(dest),
+    env=dict(os.environ,ORDER=order,MERGE_OUTPUT=str(int(args.merge)),GROUPS_COUNT='2' if args.quick else '13',RUNNER_TEMP=str(dest),
              GITHUB_STEP_SUMMARY=str(dest/'results.md'),GITHUB_OUTPUT=str(dest/'steps.txt'))
     for step in [[],*[[str(i)] for i in range(len(order))],['compare']]:
         subprocess.run([sys.executable,'-I',str(Path(__file__).resolve()),'--step',*step],env=env,check=True)
@@ -239,6 +240,13 @@ public sealed class ProbeHost : MarshalByRefObject {
                 using (var sha = System.Security.Cryptography.SHA256.Create())
                     hashes[i] = url+" "+Convert.ToBase64String(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(html)));
         };
+        if (Environment.GetEnvironmentVariable("MERGE_OUTPUT") == "1") {
+            Type application = BuildManager.GetGlobalAsaxType();
+            var assembly = application.Assembly.GetName().Name;
+            Console.WriteLine("Global.asax " + application.FullName + " in " + assembly);
+            if (!String.Equals(assembly,"BenchmarkViews",StringComparison.OrdinalIgnoreCase))
+                throw new Exception("Global.asax was not merged");
+        }
         verify(0);
         System.Threading.Tasks.Parallel.For(1, urls.Length,
             new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 4 }, verify);
@@ -288,10 +296,20 @@ class Probe {
         shutil.copy2(dep,root/dep.name)
 
 toolsdir=root/'tools'
+merging=os.environ.get('MERGE_OUTPUT','0')=='1'
+if merging:
+    import runpy
+    merger=runpy.run_path(str(Path(__file__).with_name('merge_tools.py')))
+
+def catalog(work):
+    return work/('merged-catalog.txt' if merging else 'catalog.txt')
+
 def setup_fork():
     import runpy
     tool=runpy.run_path(str(Path(__file__).with_name('build.py')))
     tool['compile_tools'](toolsdir,msbuild,exe.parent/'csc.exe')
+    if merging:
+        merger['prepare'](toolsdir,msbuild)
 
 def forkbuild(app,out,label,negative=None):
     t=clock()
@@ -361,6 +379,17 @@ def build(label):
     out = work/'compiled'
     proc = [forkbuild(app,out,label)]
     precompiled = clock()
+    merge_report=None
+    before=None
+    if merging:
+        manifest={'/'+f.relative_to(app).as_posix().lower() for f in app.rglob('*.cshtml')}
+        assert len(manifest)==count*2+cases*13+4
+        before=check_build(out,manifest,work)
+        required=cases*(1+4*(controllers+2))+3 if label=='A' else cases*5+1
+        assert before==required,(before,required)
+        print('BEFORE_MERGE',label,round(precompiled-compiled,3),'seconds',before,'view DLLs',len(manifest),'paths',flush=True)
+        merge_report=merger['run'](toolsdir,out)
+    merged=clock() if merging else precompiled
     path = work/'release.zip'
     with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         for f in sorted(out.rglob('*')):
@@ -368,7 +397,9 @@ def build(label):
                 z.write(f, f.relative_to(out).as_posix())
     sha = digest(path)
     packaged = clock()
-    report = dict(label=label,compiler={'A':'parallel-directories','C':'parallel-configurations'}[label],processes=proc,release=compiled-start,views=precompiled-compiled,zip=packaged-precompiled,toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
+    report = dict(label=label,compiler={'A':'parallel-directories','C':'parallel-configurations'}[label],processes=proc,release=compiled-start,views=precompiled-compiled,zip=packaged-merged,toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
+    merge_seconds=merge_report['seconds'] if merging else 0.0
+    report.update(merge=merge_seconds,preMergeChecks=merged-precompiled-merge_seconds,mergeTool=merge_report)
     print('RAW',json.dumps(report),flush=True)
     extracted = work/'unpacked'
     with zipfile.ZipFile(path) as archive:
@@ -378,7 +409,12 @@ def build(label):
     expected = {'/'+k.lower() for k in inputs if k.lower().endswith('.cshtml')}
     assert len(expected)==count*2+cases*13+4
     report['files']=len(expected)
-    report['dlls']=check_build(extracted,expected,work)
+    if merging:
+        report['dlls']=before
+        report['mergedDlls']=merger['inspect_merged'](extracted,expected,work,inputs)
+        assert report['mergedDlls']==1
+    else:
+        report['dlls']=check_build(extracted,expected,work)
     assert not any(f.name.lower().startswith(('mvcscope','batchhost','compilerengine','microsoft.codeanalysis')) for f in (extracted/'bin').iterdir())
     static = {f.relative_to(extracted).as_posix():digest(f) for f in extracted.rglob('*') if f.is_file() and 'bin' not in f.relative_to(extracted).parts}
     put(work/'static.json', json.dumps(static, sort_keys=True))
@@ -387,22 +423,28 @@ def build(label):
             assert digest(extracted/k)==d,k
     shutil.copy2(root/'ProbeHost.dll',extracted/'bin/ProbeHost.dll')
     ready = clock()
-    subprocess.run([str(probe),str(extracted),str(work/'catalog.txt'),str(len(expected)),str(root/'urls.txt'),str(work/'responses.txt'),str(count)],check=True,timeout=1100)
+    subprocess.run([str(probe),str(extracted),str(catalog(work)),str(len(expected)),str(root/'urls.txt'),str(work/'responses.txt'),str(count)],check=True,timeout=1100)
     end = clock()
     report.update(packageChecks=ready-packaged,render=end-ready,total=end-start)
     print('TIMED',json.dumps(report),flush=True)
     put(work/'report.json',json.dumps(report))
-    emit('|'+label+'|'+str(report['dlls'])+'|'+ '|'.join(f'{report[k]:.3f}' for k in ['release','views','zip','toZIP','packageChecks','render','total'])+'|')
-    timer(f'{label} views {report["views"]:.2f}s DLLs {report["dlls"]} package {report["toZIP"]:.2f}s verified {report["total"]:.2f}s')
+    emit('|'+label+'|'+str(report['dlls'])+'|'+str(report.get('mergedDlls',report['dlls']))+'|'+ '|'.join(f'{report[k]:.3f}' for k in ['release','views','preMergeChecks','merge','zip','toZIP','packageChecks','render','total'])+'|')
+    timer(f'{label} views {report["views"]:.2f}s merge {report["merge"]:.2f}s package {report["toZIP"]:.2f}s verified {report["total"]:.2f}s')
 
 def negative_controls():
-    damaged = root/'C/unpacked'
     target = f'/areas/group{cases-1:02d}/area03/views/section{controllers-1:02d}/_detailpage09.cshtml'
-    meta = next(f for f in (damaged/'bin').glob('*.compiled') if XML.parse(f).getroot().get('virtualPath','').lower()==target)
-    meta.rename(root/'excluded.mapping')
-    r = subprocess.run([str(probe),str(damaged),str(root/'C/catalog.txt'),str(2*count+cases*13+4),str(root/'urls.txt'),str(root/'unexpected.txt'),str(count)],capture_output=True,text=True,errors='replace',timeout=160)
-    (root/'excluded.mapping').rename(meta)
-    assert r.returncode and '_detailpage09.cshtml' in (r.stderr+r.stdout).lower(),(r.stdout+r.stderr)[:1500]
+    for label in ('CA' if merging else 'C'):
+        work=root/label
+        damaged=work/'unpacked'
+        meta=next(f for f in (damaged/'bin').glob('*.compiled') if XML.parse(f).getroot().get('virtualPath','').lower()==target)
+        hidden=work/'excluded.mapping'
+        meta.rename(hidden)
+        try:
+            r=subprocess.run([str(probe),str(damaged),str(catalog(work)),str(2*count+cases*13+4),str(root/'urls.txt'),str(work/'unexpected.txt'),str(count)],capture_output=True,text=True,errors='replace',timeout=160)
+        finally:
+            hidden.rename(meta)
+        assert r.returncode and '_detailpage09.cshtml' in (r.stderr+r.stdout).lower(),(r.stdout+r.stderr)[:1500]
+        print('REJECTED',label,'missing mapping',target,flush=True)
     src = root/'bad-source'
     app = root/'A/web'
     shutil.copytree(app/'bin',src/'bin')
@@ -420,6 +462,8 @@ def negative_controls():
 
 def compare():
     a,c = root/'A',root/'C'
+    if merging:
+        assert (a/'merged-types.json').read_bytes()==(c/'merged-types.json').read_bytes()
     for name in ['inputs.json','types.json','responses.txt','static.json']:
         assert (a/name).read_bytes()==(c/name).read_bytes(),name
     assert len((a/'responses.txt').read_text().splitlines())==count
@@ -427,7 +471,11 @@ def compare():
         assert digest(a/'responses.txt')=='df998d686b56380be751e53d76783a98f897af84a3b1d9b13b9db27da74f1d17'
     results = [json.loads((d/'report.json').read_text()) for d in (a,c)]
     emit('\nMatched input hashes, static output, all virtual paths, CLR types, statuses, content types and HTML for '+str(count)+' registered routes. SHA-256 '+digest(a/'responses.txt')+'.')
-    emit('\nView assemblies '+str([r['dlls'] for r in results])+'. Assembly count unchanged = '+str(results[0]['dlls']==results[1]['dlls'])+'.')
+    emit('\nPrecompiler view assembly counts '+str([r['dlls'] for r in results])+'.')
+    if merging:
+        assert results[0]['mergeTool']['toolHash']==results[1]['mergeTool']['toolHash']
+        assert [r['mergedDlls'] for r in results]==[1,1]
+        emit('\nEach ZIP contains one generated BenchmarkViews.dll. Both used the same SDK merger and matched the pre-merge paths and types.')
     assert results[0]['dlls']==cases*(1+4*(controllers+2))+3
     assert results[1]['dlls']==cases*5+1
     for d,split in ((a,lambda p:p.rsplit('/',1)[0]),(c,lambda p:p.split('/views/')[0])):
@@ -435,7 +483,7 @@ def compare():
         for path in json.loads((d/'types.json').read_text()):
             expected.setdefault(split(path),[]).append(path)
         assert sorted(sorted(paths) for paths in expected.values())==json.loads((d/'groups.json').read_text()),d
-    for k in ['views','toZIP','total']:
+    for k in (['views','merge','toZIP','total'] if merging else ['views','toZIP','total']):
         x,z=(r[k] for r in results)
         emit(f'\n{k} ratio directory / scope {x/z:.3f}x. Difference {x-z:.3f} seconds.')
 
@@ -447,7 +495,8 @@ if len(sys.argv)==1:
     make_probe()
     put(root/'ready','generated')
     print('Inputs',count,'routes',2*count+cases*13+4,'views','MSBuild',msbuild,flush=True)
-    emit(f'## Clean builds of {count} MVC routes with {cases*4} Areas\n\nA uses the previous four-worker compiler with one batch per directory. C schedules complete Views configurations across four workers and groups their Razor inputs. Both use the installed Framework C# compiler and identical concurrent checks on the same machine. Compiler tool build and package downloads happen before timing. All begin by copying the same source and local dependencies, rebuilding C# using MSBuild Release for .NET Framework 4.8 with no compiler server, and precompiling every Razor file. All create a complete unmerged compressed ZIP with its SHA-256. All then extract it, check every mapping, add only the test host to the extracted copy, resolve every view through System.Web and render every route. The generator, test host compilation and initial NuGet downloads are outside the timers. No precompiled inputs or incremental steps. All durations in seconds.\n\n|Path|View DLLs|Stage and C#|Views incl assembly|Compress and hash|To ZIP|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|---:|')
+    packaging='Both check the input mappings, run aspnet_merge -o BenchmarkViews, compress the complete merged output and hash the ZIP.' if merging else 'Both compress the complete unmerged output and hash the ZIP.'
+    emit(f'## Clean builds of {count} MVC routes with {cases*4} Areas\n\nA uses the previous four-worker compiler with one batch per directory. C schedules complete Views configurations across four workers and groups their Razor inputs. Both use the installed Framework C# compiler and identical concurrent checks on the same machine. Compiler tool build and package downloads happen before timing. All begin by copying the same source and local dependencies, rebuilding C# using MSBuild Release for .NET Framework 4.8 with no compiler server, and precompiling every Razor file. {packaging} All then extract it, check every mapping, add only the test host to the extracted copy, resolve every view through System.Web and render every route. The generator, test host compilation and initial NuGet downloads are outside the timers. No precompiled inputs or incremental steps. All durations in seconds.\n\n|Path|View DLLs before|Generated assembly count after merge or view DLLs if unmerged|Stage and C#|Views incl assembly|Check before merge|Merge|Compress and hash|To ZIP|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
 elif sys.argv[1]=='compare':
     negative_controls()
     compare()

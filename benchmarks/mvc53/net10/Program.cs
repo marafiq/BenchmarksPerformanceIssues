@@ -20,9 +20,10 @@ internal static class Program
 
     static int Main(string[] args)
     {
-        if (args.Length != 3)
+        if (args.Length==3 && args[0]=="--compare") return WrapperCheck.Compare(args[1],args[2]);
+        if (args.Length is <3 or >5 || args.Length==5 && args[4]!="--wait")
         {
-            Console.Error.WriteLine("BatchCompiler <source> <new-output> <net48-reference-dir>");
+            Console.Error.WriteLine("BatchCompiler <source> <new-output> <net48-reference-dir> [<separate-bin> [--wait]]");
             return 2;
         }
         string site = Path.GetFullPath(args[0]), dest = Path.GetFullPath(args[1]), refs = Path.GetFullPath(args[2]);
@@ -32,7 +33,10 @@ internal static class Program
             if (Path.Exists(dest) || Path.GetRelativePath(site,dest).Split(Path.DirectorySeparatorChar)[0] != "..")
                 throw new IOException("Use a fresh output outside the source tree.");
             bool zip = dest.EndsWith(".zip",StringComparison.OrdinalIgnoreCase);
-            Build(site,stage,refs,zip);
+            if (args.Length>3 && Directory.Exists(Path.Combine(site,"bin")))
+                throw new IOException("Split input requires a source tree without bin");
+            string bin=args.Length>3 ? Path.GetFullPath(args[3]) : Path.Combine(site,"bin");
+            Build(site,stage,refs,zip,bin,args.Length==5);
             if (zip) File.Move(stage,dest); else Directory.Move(stage,dest);
             return 0;
         }
@@ -44,7 +48,7 @@ internal static class Program
         finally { if (Directory.Exists(stage)) Directory.Delete(stage,true); else if (File.Exists(stage)) File.Delete(stage); }
     }
 
-    private static void Build(string site,string stage,string refs,bool zip)
+    private static void Build(string site,string stage,string refs,bool zip,string bin,bool wait)
     {
         var sw = Stopwatch.StartNew();
         var (inputs,staticFiles,app) = ReadSite(site);
@@ -53,42 +57,28 @@ internal static class Program
         var pages = LiteralFamilies.Generate(site,inputs,jobs);
         double generated = sw.Elapsed.TotalSeconds;
         var groups = pages.GroupBy(page=>page.Shape).Select(g=>g.ToArray()).ToArray();
-        var sources = groups.SelectMany((g,i)=>Views.EmitGroup(g,i)).ToList();
+        List<Forwarders> plans=[];
+        var sources = groups.SelectMany((g,i)=>Views.EmitGroup(g,i,plans)).ToList();
         if (app != null)
             sources.Add(new("/Global.asax","namespace ASP { public class global_asax : global::" + app + " {} }"));
         else
             sources.Add(new("ApplicationType","namespace ASP { public class global_asax : global::System.Web.HttpApplication {} }"));
         Directory.CreateDirectory(Path.GetDirectoryName(stage)!);
-        using var image = new MemoryStream();
+        using var compiled = new MemoryStream();
         var trees = new SyntaxTree[sources.Count];
         Parallel.For(0,sources.Count,jobs,i=>trees[i] = CSharpSyntaxTree.ParseText(sources[i].Code,Options,sources[i].Path,Encoding.UTF8));
         string[] required = ["mscorlib","System","System.Web","System.Core","System.Configuration","System.Data",
             "System.Xml","System.Xml.Linq","Microsoft.CSharp","System.ComponentModel.DataAnnotations",
             "System.Web.Extensions","System.Drawing","System.Web.ApplicationServices","System.Runtime.Serialization"];
-        var references = required.Select(n=>Path.Combine(refs,n+".dll")).Concat(Directory.GetFiles(Path.Combine(site,"bin"),"*.dll"))
-            .Select(path=>MetadataReference.CreateFromFile(path));
-        var compilation = CSharpCompilation.Create(AssemblyName,trees,references,
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel:OptimizationLevel.Release,
-                deterministic:true,concurrentBuild:true,assemblyIdentityComparer:DesktopAssemblyIdentityComparer.Default));
-        double combined = sw.Elapsed.TotalSeconds;
-        {
-            var result = compilation.Emit(image);
-            if (!result.Success)
-                throw new InvalidDataException(Views.Errors(site,inputs,compilation,trees[^1],result.Diagnostics));
-        }
-        double emitted = sw.Elapsed.TotalSeconds;
-        image.Position = 0;
-        using (var pe = new PEReader(image,PEStreamOptions.LeaveOpen))
-        {
-            var md = pe.GetMetadataReader();
-            var actual = md.TypeDefinitions.Select(h=>md.GetTypeDefinition(h)).Where(t=>md.GetString(t.Namespace)=="ASP")
-                .Select(t=>md.GetString(t.Name)).ToHashSet(StringComparer.Ordinal);
-            if (!actual.Contains("global_asax") || inputs.Any(p=>!actual.Contains(p.Name)))
-                throw new InvalidDataException("Missing emitted ASP class");
-            var dependencies = md.AssemblyReferences.Select(x=>md.GetString(md.GetAssemblyReference(x).Name)).ToArray();
-            if (!dependencies.Contains("mscorlib") || dependencies.Any(x=>x is "System.Private.CoreLib" or "BatchCompiler"))
-                throw new InvalidDataException("Invalid framework dependencies");
-        }
+        var framework=required.Select(n=>MetadataReference.CreateFromFile(Path.Combine(refs,n+".dll"))).ToArray();
+        double prepared = sw.Elapsed.TotalSeconds;
+        if (wait && Console.ReadLine()!="READY") throw new IOException("Application build did not complete");
+        double ready = sw.Elapsed.TotalSeconds;
+        var binaries=Directory.GetFileSystemEntries(bin).Order(StringComparer.Ordinal).ToArray();
+        if (binaries.Length==0 || binaries.Any(p=>!File.Exists(p) || !p.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("Expected application assemblies only");
+        double combined=0,emitted=0,expanded=0,packed=0;
+        int bytes=0;
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var package = zip ? ZipFile.Open(stage,ZipArchiveMode.Create) : null)
         {
@@ -113,19 +103,58 @@ internal static class Program
                     new XAttribute("assembly",AssemblyName),new XAttribute("type","ASP."+name));
                 Write("bin/"+key+".compiled",Encoding.UTF8.GetBytes(element.ToString(SaveOptions.DisableFormatting)));
             }
-            foreach (var relative in staticFiles) Write(relative,File.ReadAllBytes(Path.Combine(site,relative)));
-            Write("bin/"+AssemblyName+".dll",image.GetBuffer().AsSpan(0,checked((int)image.Length)));
-            Write("PrecompiledApp.config","\uFEFF<precompiledApp version=\"2\" updatable=\"false\"/>"u8);
-            if (app != null) Map("App_global.asax","/global.asax","global_asax",8);
-            var stub=Encoding.UTF8.GetBytes(Stub);
-            foreach (var p in inputs)
+            var content=Task.Run(()=>
             {
-                Map(p.Key,p.Path,p.Name,2);
-                Write(p.Path[1..],stub);
+                foreach (var relative in staticFiles) Write(relative,File.ReadAllBytes(Path.Combine(site,relative)));
+                foreach (var path in binaries) Write("bin/"+Path.GetFileName(path),File.ReadAllBytes(path));
+                Write("PrecompiledApp.config","\uFEFF<precompiledApp version=\"2\" updatable=\"false\"/>"u8);
+                if (app != null) Map("App_global.asax","/global.asax","global_asax",8);
+                var stub=Encoding.UTF8.GetBytes(Stub);
+                foreach (var p in inputs)
+                {
+                    Map(p.Key,p.Path,p.Name,2);
+                    Write(p.Path[1..],stub);
+                }
+                packed=sw.Elapsed.TotalSeconds;
+            });
+            try
+            {
+                var references=framework.Concat(binaries.Select(path=>MetadataReference.CreateFromFile(path)));
+                var compilation = CSharpCompilation.Create(AssemblyName,trees,references,
+                    new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel:OptimizationLevel.Release,
+                        deterministic:true,concurrentBuild:true,assemblyIdentityComparer:DesktopAssemblyIdentityComparer.Default));
+                combined = sw.Elapsed.TotalSeconds;
+                {
+                    var result = compilation.Emit(compiled);
+                    if (!result.Success)
+                        throw new InvalidDataException(Views.Errors(site,inputs,compilation,trees[^1],result.Diagnostics));
+                }
+                emitted = sw.Elapsed.TotalSeconds;
+                using var image=Forwarders.Expand(compiled,plans,refs,bin);
+                expanded=sw.Elapsed.TotalSeconds;
+                image.Position = 0;
+                using (var pe = new PEReader(image,PEStreamOptions.LeaveOpen))
+                {
+                    var md = pe.GetMetadataReader();
+                    var actual = md.TypeDefinitions.Select(h=>md.GetTypeDefinition(h)).Where(t=>md.GetString(t.Namespace)=="ASP")
+                        .Select(t=>md.GetString(t.Name)).ToHashSet(StringComparer.Ordinal);
+                    if (!actual.Contains("global_asax") || inputs.Any(p=>!actual.Contains(p.Name)))
+                        throw new InvalidDataException("Missing emitted ASP class");
+                    var dependencies = md.AssemblyReferences.Select(x=>md.GetString(md.GetAssemblyReference(x).Name)).ToArray();
+                    if (!dependencies.Contains("mscorlib") || dependencies.Any(x=>x is "System.Private.CoreLib" or "BatchCompiler" or "Mono.Cecil"))
+                        throw new InvalidDataException("Invalid framework dependencies");
+                }
+                content.GetAwaiter().GetResult();
+                bytes=checked((int)image.Length);
+                Write("bin/"+AssemblyName+".dll",image.GetBuffer().AsSpan(0,bytes));
+            }
+            finally
+            {
+                if (!content.IsCompletedSuccessfully) content.GetAwaiter().GetResult();
             }
         }
-        Console.WriteLine($"SOURCE_MERGE views={inputs.Length} groups={groups.Length} units={trees.Length} emits=1 bytes={image.Length} workers={jobs.MaxDegreeOfParallelism}");
-        Console.WriteLine($"SECONDS scan={scan:F3} razor={generated-scan:F3} combine={combined-generated:F3} roslyn={emitted-combined:F3} publish={sw.Elapsed.TotalSeconds-emitted:F3} total={sw.Elapsed.TotalSeconds:F3}");
+        Console.WriteLine($"SOURCE_MERGE views={inputs.Length} groups={groups.Length} units={trees.Length} emits=1 bytes={bytes} workers={jobs.MaxDegreeOfParallelism} forwarders={plans.Sum(p=>p.Pages.Length-1)}");
+        Console.WriteLine($"SECONDS scan={scan:F3} razor={generated-scan:F3} combine={prepared-generated:F3} wait={ready-prepared:F3} bindSetup={combined-ready:F3} roslyn={emitted-combined:F3} forwarders={expanded-emitted:F3} contentConcurrent={packed-ready:F3} publish={sw.Elapsed.TotalSeconds-expanded:F3} total={sw.Elapsed.TotalSeconds:F3}");
     }
 
     private static (SourcePage[],List<string>,string?) ReadSite(string site)
@@ -171,9 +200,9 @@ internal static class Program
                 pages.Add(new("/"+relative,name,key,usings));
             }
             else if (relative=="Web.config" || relative.EndsWith("/Views/Web.config",StringComparison.OrdinalIgnoreCase) ||
-                relative=="Views/Web.config" || (relative.StartsWith("bin/") && relative.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)))
+                relative=="Views/Web.config")
                 files.Add(relative);
-            else throw new InvalidDataException("Unsupported file or configuration boundary " + relative);
+            else if (!relative.StartsWith("bin/",StringComparison.Ordinal)) throw new InvalidDataException("Unsupported file or configuration boundary " + relative);
         }
         if (pages.Count==0) throw new InvalidDataException("No Razor views found");
         return (pages.ToArray(),files,app);

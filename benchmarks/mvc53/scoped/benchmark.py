@@ -393,9 +393,12 @@ def emit(msg):
 def timer(s):
     with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as f:
         print('timing='+s,file=f)
-def restore_and_build(work):
+def restore_and_build(work,stage_views=True):
     app = work/'web'
-    shutil.copytree(source,app)
+    if stage_views:
+        shutil.copytree(source,app)
+    else:
+        app.mkdir()
     shutil.copytree(libs,work/'deps')
     for name in ['Sample.csproj','Application.cs']:
         shutil.copy2(root/name,work/name)
@@ -438,21 +441,21 @@ def build(label):
     work = root/label
     work.mkdir()
     start = clock()
-    app = restore_and_build(work)
-    compiled = clock()
     path = work/'release.zip'
     if modes[label]=='net10':
-        stats=direct['invoke'](toolsdir,app,path)
-        emitted=clock()
-        direct['check_archive'](path,app,work,2*count+cases*13+4,stats)
+        app=source
+        stats,compiled,emitted=direct['pipeline'](toolsdir,app,work,path,restore_and_build)
+        direct['check_archive'](path,app,work,2*count+cases*13+4,stats,work/'web/bin')
         checked=clock()
         sha=digest(path)
         packaged=clock()
         report=dict(label=label,compiler=modes[label],release=compiled-start,combined=emitted-compiled,
-                    sourceMerge=stats,preMergeChecks=checked-emitted,hashSeconds=packaged-checked,
+                    sourceMerge=stats,zipReady=emitted-start,archiveChecks=checked-emitted,hashSeconds=packaged-checked,
                     toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
         print('RAW',json.dumps(report),flush=True)
         return verify(work,app,path,report,1,start,packaged,label)
+    app = restore_and_build(work)
+    compiled = clock()
     out = work/'compiled'
     proc = [forkbuild(app,out,label)]
     precompiled = clock()
@@ -473,9 +476,10 @@ def build(label):
         for f in sorted(out.rglob('*')):
             if f.is_file():
                 z.write(f, f.relative_to(out).as_posix())
+    zip_ready = clock()
     sha = digest(path)
     packaged = clock()
-    report = dict(label=label,compiler=modes[label],processes=proc,release=compiled-start,views=precompiled-compiled,zip=packaged-merged,toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
+    report = dict(label=label,compiler=modes[label],processes=proc,release=compiled-start,views=precompiled-compiled,zip=packaged-merged,zipReady=zip_ready-start,hashSeconds=packaged-zip_ready,toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
     merge_seconds=merge_report['seconds'] if merging else 0.0
     report.update(merge=merge_seconds,preMergeChecks=merged-precompiled-merge_seconds,mergeTool=merge_report)
     print('RAW',json.dumps(report),flush=True)
@@ -486,6 +490,11 @@ def verify(work,app,path,report,before,start,packaged,label):
     with zipfile.ZipFile(path) as archive:
         archive.extractall(extracted)
     inputs = metadata(app)
+    if modes[label]=='net10':
+        binaries=metadata(work/'web')
+        assert binaries and all(p.lower().startswith('bin/') and p.lower().endswith('.dll') for p in binaries)
+        assert inputs.keys().isdisjoint(binaries)
+        inputs.update(binaries)
     put(work/'inputs.json',json.dumps(inputs,sort_keys=True))
     expected = {'/'+k.lower() for k in inputs if k.lower().endswith('.cshtml')}
     assert len(expected)==count*2+cases*13+4
@@ -511,9 +520,9 @@ def verify(work,app,path,report,before,start,packaged,label):
     print('TIMED',json.dumps(report),flush=True)
     put(work/'report.json',json.dumps(report))
     if rewrite:
-        combined=report['toZIP']-report['release']
-        emit(f"|{report['compiler']}|{report['release']:.3f}|{combined:.3f}|{report['toZIP']:.3f}|{report['packageChecks']:.3f}|{report['render']:.3f}|{report['total']:.3f}|")
-        timer(f"{label} through ZIP {report['toZIP']:.2f}s verified {report['total']:.2f}s")
+        combined=report['zipReady']-report['release']
+        emit(f"|{report['compiler']}|{report['release']:.3f}|{combined:.3f}|{report['zipReady']:.3f}|{report['toZIP']:.3f}|{report['packageChecks']:.3f}|{report['render']:.3f}|{report['total']:.3f}|")
+        timer(f"{label} ZIP ready {report['zipReady']:.2f}s verified {report['total']:.2f}s")
         return
     emit('|'+label+'|'+str(report['dlls'])+'|'+str(report.get('mergedDlls',report['dlls']))+'|'+ '|'.join(f'{report[k]:.3f}' for k in ['release','views','preMergeChecks','merge','zip','toZIP','packageChecks','render','total'])+'|')
     timer(f'{label} views {report["views"]:.2f}s merge {report["merge"]:.2f}s package {report["toZIP"]:.2f}s verified {report["total"]:.2f}s')
@@ -583,7 +592,7 @@ def compare():
                 keys=sorted(Path(k).name.lower() for k in z.namelist() if k.lower().endswith('.compiled'))
                 assert keys==json.loads((c/'archive-files.json').read_text()),'Mapping filename mismatch'
         emit('\nBoth packages contain Global.asax and every view in one BenchmarkViews.dll. All mapping filenames matched.')
-        for key in ['toZIP','total']:
+        for key in ['zipReady','toZIP','total']:
             x,z=previous[key],candidate[key]
             emit(f'\n{key} previous / .NET 10 {x/z:.3f}x. Difference {x-z:.3f}s. 100x target {x/100:.3f}s. Target met {z<=x/100}.')
         return
@@ -623,7 +632,7 @@ if len(sys.argv)==1:
     put(root/'ready','generated')
     print('Inputs',count,'routes',2*count+cases*13+4,'views','MSBuild',msbuild,flush=True)
     if rewrite:
-        emit(f'## Clean builds of {count} MVC routes\n\nBoth start with fresh staging and a Release MSBuild rebuild of the same .NET Framework 4.8 app. The previous compiler groups views, shares writes and uses the SDK merger. The .NET 10 tool combines generated C# for all Razor views and Global.asax in a single Roslyn compilation and streams the deployment ZIP. Both timers include all compiler work, mapping checks, compression and hashing. Verification includes extraction, static files, dependencies, all type lookups and every HTTP response. Setup, independent two-page preflight, intentional faults and comparisons between outputs are outside both timers.\n\n|Compiler|Stage and C#|Views, merge, checks and ZIP|Through ZIP|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|')
+        emit(f'## Clean builds of {count} MVC routes\n\nBoth start from identical source with fresh output and a Release MSBuild rebuild of the same .NET Framework 4.8 app. The previous compiler stages the web tree, checks mappings, shares writes and uses the SDK merger. The .NET 10 tool reads the source directly during MSBuild, compiles the generated C# and expands checked forwarders into the same assembly. ZIP ready includes the application build, view compilation, merge and compression. The next column adds any archive checks and hashing. Verification includes extraction, static files, dependencies, all type lookups and every HTTP response. Setup, independent two-page preflight, intentional faults and comparisons between outputs are outside both timers.\n\n|Compiler|Until app built|Remaining to ZIP|ZIP ready|Through ZIP checks|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|')
         sys.exit(0)
     packaging='Both check the input mappings, run aspnet_merge -o BenchmarkViews, compress the complete merged output and hash the ZIP.' if merging else 'Both compress the complete unmerged output and hash the ZIP.'
     methods=('A uses four workers grouping views by configuration. C uses the same grouping and shares repeated Razor writes within each assembly, preparing additional mappings during the SDK merge.' if sharing else 'A uses the previous four-worker compiler with one batch per directory. C schedules complete Views configurations across four workers and groups their Razor inputs.')

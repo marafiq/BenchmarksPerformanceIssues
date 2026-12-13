@@ -159,7 +159,7 @@ static class Views
         "public class " + name + " : " + parent + "{\n" + ApplicationProperty +
         "\npublic override void Execute(){\n" + body + "\n}\n}\n";
 
-    internal static IEnumerable<Batch> EmitGroup(Page[] pages,int group)
+    internal static IEnumerable<Batch> EmitGroup(Page[] pages,int group,List<Forwarders> plans)
     {
         var template = pages[0];
         if (template.Standalone != null)
@@ -201,6 +201,11 @@ static class Views
         yield return new(template.Source.Path,header[0] + "public abstract class " + common + " : " + header[1] +
             "{\n" + ApplicationProperty + "\nprotected void " + Reserved + "Render(" + declaration + "){\n" +
             Body(arguments) + "\n}}}\n");
+        if (Forwarders.Plan(common,pages,slots) is { } plan)
+        {
+            plans.Add(plan);
+            pages=[template];
+        }
         foreach (var part in pages.Chunk(192))
         {
             var output = new StringBuilder("namespace ASP {\n");

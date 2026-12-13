@@ -34,11 +34,39 @@ def invoke(tools,app,path,negative=None):
         print('REJECTED C',negative,flush=True)
         return
     r.check_returncode()
+    return parse_result(text,path)
+
+def parse_result(text,path):
     parsed=re.search(r'SOURCE_MERGE views=(\d+) groups=(\d+) units=(\d+) emits=1 bytes=(\d+)',text)
     assert parsed and path.exists()
     return dict(zip(['views','groups','units','imageBytes'],map(int,parsed.groups())))
 
-def check_archive(path,app,work,count,stats):
+def pipeline(tools,source,work,path,rebuild):
+    compiler,refs=tool_files(tools)
+    binary=work/'web/bin'
+    assert not (source/'bin').exists() and not binary.exists()
+    with subprocess.Popen(['dotnet',str(compiler),str(source),str(path),str(refs),str(binary),'--wait'],
+                          stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                          text=True,errors='replace') as process:
+        try:
+            rebuild(work,stage_views=False)
+            compiled=time.perf_counter()
+            text,_=process.communicate('READY\n',timeout=600)
+            emitted=time.perf_counter()
+        except BaseException:
+            process.kill()
+            process.communicate()
+            raise
+        print(text[:2200],flush=True)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode,process.args,output=text)
+        stats=parse_result(text,path)
+        forwarders=re.search(r'forwarders=(\d+)',text)
+        assert forwarders and int(forwarders[1])>0
+        stats['forwarders']=int(forwarders[1])
+        return stats,compiled,emitted
+
+def check_archive(path,app,work,count,stats,bin_dir=None):
     expected={'/'+p.relative_to(app).as_posix().lower() for p in app.rglob('*.cshtml')}
     assert count==len(expected)==stats['views']
     table={}
@@ -49,6 +77,9 @@ def check_archive(path,app,work,count,stats):
         assert XML.fromstring(z.read('PrecompiledApp.config')).get('updatable')=='false'
         assert z.getinfo('bin/BenchmarkViews.dll').file_size==stats['imageBytes']
         orig={f.relative_to(app).as_posix().lower() for f in app.rglob('*.dll')}
+        if bin_dir is not None:
+            assert not orig and (bin_dir/'Sample.dll').is_file()
+            orig={'bin/'+f.name.lower() for f in bin_dir.glob('*.dll')}
         assert {p for p in names if p.endswith('.dll')}==orig|{'bin/benchmarkviews.dll'}
         assert {'/'+p for p in names if p.endswith('.cshtml')}==expected
         for name in z.namelist():

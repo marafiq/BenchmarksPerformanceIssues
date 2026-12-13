@@ -16,6 +16,12 @@ canonical=p.replace('def check_build(out,expected,work,cache=None):','def check_
     '        element = XML.parse(f).getroot()\n        if cache is not None:\n            cache[f.name]=element\n        m = element.attrib',
     '        m = XML.parse(f).getroot().attrib')
 assert ast.dump(funcs(canonical)['check_build'])==ast.dump(funcs(original)['check_build'])
+stage=f['restore_and_build']
+assert ast.unparse(stage.args)=='work, stage_views=True'
+branch=stage.body[1]
+assert ast.unparse(branch.test)=='stage_views' and [ast.unparse(x) for x in branch.orelse]==['app.mkdir()']
+stage.args=funcs(original)['restore_and_build'].args
+stage.body[1:2]=branch.body
 for name in ('generate','restore_and_build','digest','metadata'):
     assert ast.dump(f[name])==ast.dump(funcs(original)[name]),name
 for name in ['put','digest','generate','check_build','compare']:

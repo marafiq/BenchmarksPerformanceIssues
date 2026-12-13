@@ -36,6 +36,20 @@ def check_pair(compiler,site,refs,root,case,failure=None):
         print('Matched',len(a.namelist()),'files, assembly SHA-256',
               hashlib.sha256(a.read('bin/BenchmarkViews.dll')).hexdigest(),flush=True)
 
+def check_forwarders(compiler,site,refs,root,case):
+    packages=[]
+    for mode in ('1','0'):
+        path=root/(case+'-forwarders-'+mode+'.zip')
+        r=subprocess.run(['dotnet',str(compiler),str(site),str(path),str(refs)],
+            env=dict(os.environ,MVC53_ROSLYN_WRAPPERS=mode,MVC53_PARSE_EACH='0'),
+            capture_output=True,text=True,timeout=360)
+        assert r.returncode==0,(r.stdout+r.stderr)[:1500]
+        count=int(re.search(r'forwarders=(\d+)',r.stdout)[1])
+        print(case,'forwarders',count,flush=True)
+        assert (count==0)==(mode=='1')
+        packages.append(str(path))
+    subprocess.run(['dotnet',str(compiler),'--compare',*packages],check=True,timeout=180)
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('compiler',type=Path)
@@ -68,8 +82,17 @@ def main():
         check_pair(opts.compiler,site,opts.references,root,'invalid','Nope')
         bad.write_text('@model Bench.Row\n<span>@(Model.Id + 08</span>')
         check_pair(opts.compiler,site,opts.references,root,'syntax','variable2.cshtml')
+        bad.unlink()
+        for i in range(40):
+            value=fr'User{i:02d} \\ \" \u03a9'
+            path=site/'Views'/f'Forward{i:02d}.cshtml'
+            path.write_text('@model Bench.Row\n@{ ViewBag.Title = "'+value+'"; }\n<span>Label'+str(i)+' @Model.Name</span>',encoding='utf8')
+        check_forwarders(opts.compiler,site,opts.references,root,'escaped')
+        path.write_text('@model Bench.Row\n<p>@Model.Nope</p>')
+        check_pair(opts.compiler,site,opts.references,root,'broken-forwarder','Nope')
         if opts.full:
             check_pair(opts.compiler,opts.fixture,opts.references,root,'full')
+            check_forwarders(opts.compiler,opts.fixture,opts.references,root,'full')
 
 if __name__=='__main__':
     main()

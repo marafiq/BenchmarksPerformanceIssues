@@ -1,0 +1,363 @@
+name: Compare compiler workers and verified local package reuse
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-parallel.yml']
+permissions: {}
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Create and check the MVC fixture and warm up
+        shell: python
+        run: |
+          from pathlib import Path
+          source = r'''
+          import io, json, os, platform, shutil, statistics, subprocess, tempfile, time, urllib.request, winreg, zipfile
+          import xml.etree.ElementTree as XML
+          from pathlib import Path
+
+          exe = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/aspnet_compiler.exe'
+          assert exe.is_file()
+          with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full') as key:
+              release = winreg.QueryValueEx(key, 'Release')[0]
+          assert release >= 528040
+          print('Compiler', exe, 'Windows', platform.version(), 'framework release', release, 'logical CPUs', os.cpu_count(), flush=True)
+          root = Path(os.environ['RUNNER_TEMP']) / 'mvc53areas'
+          root.mkdir(exist_ok=True)
+          libs = root / 'libs'
+          libs.mkdir(exist_ok=True)
+          for package,version,tfm in [('microsoft.aspnet.mvc','5.3.0','net45'), ('microsoft.aspnet.webpages','3.3.0','net45'), ('microsoft.aspnet.razor','3.3.0','net45'), ('microsoft.web.infrastructure','1.0.0','net40')]:
+              if (root / "ready").exists():
+                  continue
+              url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg'
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=40) as response:
+                          data = response.read()
+                      break
+                  except OSError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(2)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  names = [n for n in z.namelist() if n.startswith('lib/') and n.count('/') == 2 and n.lower().endswith('.dll')]
+                  files = [n for n in names if n.split('/')[1] == tfm] or names
+                  assert files, package
+                  for name in files:
+                      (libs / Path(name).name).write_bytes(z.read(name))
+                      print(package, version, name)
+
+          viewconfig = """<configuration>
+          <configSections>
+          <sectionGroup name="system.web.webPages.razor" type="System.Web.WebPages.Razor.Configuration.RazorWebSectionGroup, System.Web.WebPages.Razor">
+          <section name="host" type="System.Web.WebPages.Razor.Configuration.HostSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          <section name="pages" type="System.Web.WebPages.Razor.Configuration.RazorPagesSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          </sectionGroup>
+          </configSections>
+          <system.web.webPages.razor>
+          <host factoryType="System.Web.Mvc.MvcWebRazorHostFactory, System.Web.Mvc"/>
+          <pages pageBaseType="System.Web.Mvc.WebViewPage">
+          <namespaces><add namespace="System.Web.Mvc"/><add namespace="System.Web.Mvc.Html"/></namespaces>
+          </pages>
+          </system.web.webPages.razor>
+          </configuration>"""
+
+          def generate(site, folders, count):
+              shutil.copytree(libs, site / 'bin')
+              (site / 'Views').mkdir()
+              (site / 'Views/Web.config').write_text(viewconfig)
+              expected = set()
+              for i in range(count):
+                  rel = f'Views/F{i % folders:02d}/Page{i:03d}.cshtml'
+                  page = site / rel
+                  page.parent.mkdir(exist_ok=True)
+                  expected.add('/' + rel.lower())
+                  rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                  page.write_text('@model System.String\n<h1>Page ' + str(i) + '</h1>\n' + '\n'.join(rows))
+              return expected
+
+          def generate_areas(site):
+              shutil.copytree(libs, site / 'bin')
+              (site / 'Views/Shared').mkdir(parents=True)
+              (site / 'Views/Web.config').write_text(viewconfig)
+              (site / 'Views/Shared/_Layout.cshtml').write_text('<html><body>@RenderBody()</body></html>\n')
+              (site / 'Global.asax').write_text('<%@ Application Inherits="Sample.WebApplication" Language="C#" %>')
+              controllers = ['using System.Web.Mvc;', 'namespace Sample { public class WebApplication : System.Web.HttpApplication { protected void Application_Start() { AreaRegistration.RegisterAllAreas(); } } }']
+              routes = 0
+              for area in range(50):
+                  a = f'Area{area:02d}'
+                  views = site / 'Areas' / a / 'Views'
+                  (views / 'Shared').mkdir(parents=True)
+                  (views / 'Web.config').write_text(viewconfig)
+                  (views / '_ViewStart.cshtml').write_text('@{ Layout = "~/Views/Shared/_Layout.cshtml"; }\n')
+                  (views / 'Shared/_Summary.cshtml').write_text('@model System.String\n<aside>@Model</aside>\n')
+                  controllers.append('namespace Sample.Areas.' + a + ' {')
+                  controllers.append('public class Registration : AreaRegistration { public override string AreaName { get { return "' + a + '"; } } public override void RegisterArea(AreaRegistrationContext context) {')
+                  actions = []
+                  for c in range(10):
+                      ctrl = f'Section{c:02d}'
+                      folder = views / ctrl
+                      folder.mkdir()
+                      actions.append('public class ' + ctrl + 'Controller : Controller {')
+                      for k in range(10):
+                          page = f'Page{k:02d}'
+                          route = a + '/' + ctrl + '/' + page
+                          controllers.append('context.MapRoute("' + route.replace('/','_') + '", "' + route + '", new { controller="' + ctrl + '", action="' + page + '" }, new string[] { "Sample.Areas.' + a + '" });')
+                          actions.append('public ActionResult ' + page + '() { return View("' + page + '", (object)"Sample"); }')
+                          rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
+                          (folder / (page + '.cshtml')).write_text('@model System.String\n<h1>' + route + '</h1>\n@Html.Partial("_Summary", (object)Model)\n' + '\n'.join(rows))
+                          routes += 1
+                      actions.append('}')
+                  controllers.append('} }')
+                  controllers.extend(actions)
+                  controllers.append('}')
+              source = root / 'Application.cs'
+              source.write_text('\n'.join(controllers))
+              assert routes == 5000
+              csc = exe.with_name('csc.exe')
+              dll = site / 'bin' / 'Sample.dll'
+              refs = ['-r:' + str(x) for x in libs.glob('*.dll')]
+              subprocess.run([str(csc), '-nologo', '-target:library','-optimize+', '-out:'+str(dll), '-r:System.Web.dll', *refs, str(source)], check=True)
+              check = root / 'Check.cs'
+              check.write_text("""using System;
+          using System.Linq;
+          using System.Web.Mvc;
+          using System.Web.Routing;
+          class Check {
+              static int Main() {
+                  var routes = new RouteCollection();
+                  foreach (var t in typeof(Sample.WebApplication).Assembly.GetTypes().Where(x => typeof(AreaRegistration).IsAssignableFrom(x))) {
+                      var area = (AreaRegistration)Activator.CreateInstance(t);
+                      area.RegisterArea(new AreaRegistrationContext(area.AreaName, routes));
+                  }
+                  var distinct = routes.OfType<Route>().Select(x => x.Url).Distinct().Count();
+                  Console.WriteLine("Registered routes: " + routes.Count + " distinct URLs: " + distinct);
+                  return distinct == 5000 && routes.Count == 5000 ? 0 : 1;
+              }
+          }""")
+              checker = site / 'bin' / 'Check.exe'
+              subprocess.run([str(csc), '-nologo', '-target:exe','-out:'+str(checker), '-r:System.Web.dll','-r:'+str(dll),*refs,str(check)], check=True)
+              subprocess.run([str(checker)], check=True)
+              checker.unlink()
+              expected = {'/' + v.relative_to(site).as_posix().lower() for v in site.rglob('*.cshtml')}
+              assert len(expected) == 5101
+              print('AREAS',50,'controllers',500,'routes',routes,'views',len(expected),'directories',len({v.parent for v in site.rglob('*.cshtml')}),flush=True)
+              return expected
+
+
+          import sys, hashlib
+          from concurrent.futures import ThreadPoolExecutor
+          clock = time.perf_counter
+          site = root / 'app'
+          config = '<configuration><system.web><compilation debug="false" targetFramework="4.8"/><httpRuntime targetFramework="4.8"/></system.web></configuration>'
+          probe = root / 'Probe.exe'
+
+          def make_probe():
+              host = root/'ProbeHost.cs'
+              host.write_text("""
+          using System;
+          using System.IO;
+          using System.Web.Compilation;
+          public sealed class ProbeHost : MarshalByRefObject {
+              public int Check(string catalog) {
+                  int n = 0;
+                  foreach (var entry in File.ReadAllLines(catalog)) {
+                      var item = entry.Split('|');
+                      var t = BuildManager.GetCompiledType("~" + item[0]);
+                      if (t == null || t.FullName != item[1] || !String.Equals(t.Assembly.GetName().Name, item[2], StringComparison.OrdinalIgnoreCase))
+                          throw new Exception("Mapping mismatch at " + item[0]);
+                      n++;
+                  }
+                  return n;
+              }
+          }""")
+              runner = root / 'Probe.cs'
+              runner.write_text("""
+          using System;
+          using System.IO;
+          using System.Web.Hosting;
+          class Probe {
+              static int Main(string[] args) {
+                  var host = (ProbeHost)ApplicationHost.CreateApplicationHost(
+                      typeof(ProbeHost), "/", Path.GetFullPath(args[0]) + Path.DirectorySeparatorChar);
+                  int n = host.Check(args[1]);
+                  Console.WriteLine("System.Web resolved " + n + " types");
+                  return n == Int32.Parse(args[2]) ? 0 : 1;
+              }
+          }""")
+              csc = exe.with_name('csc.exe')
+              probelib = root / 'ProbeHost.dll'
+              subprocess.run([str(csc),'-nologo','-target:library','-r:System.Web.dll','-out:'+str(probelib),str(host)],check=True)
+              subprocess.run([str(csc),'-nologo','-platform:x64','-r:System.Web.dll','-r:'+str(probelib),'-out:'+str(probe),str(runner)],check=True)
+              shutil.copy2(probelib,site/'bin/ProbeHost.dll')
+
+          def native(src,dest):
+              start = clock()
+              r = subprocess.run([str(exe),'-nologo','-c','-v','/','-p',str(src),str(dest)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',timeout=650)
+              if r.returncode:
+                  print(r.stdout[:3500], flush=True)
+                  r.check_returncode()
+              return clock()-start
+
+          def split_compile(i,count,label):
+              src = root / f'{label}-input-{i}'
+              out = root / f'{label}-output-{i}'
+              shutil.copytree(site/'bin',src/'bin')
+              for f in ['Web.config','Global.asax']:
+                  shutil.copyfile(site/f,src/f)
+              if i == 0:
+                  shutil.copytree(site/'Views',src/'Views')
+              for area in sorted((site/'Areas').iterdir())[i::count]:
+                  shutil.copytree(area,src/'Areas'/area.name)
+              return out,native(src,out)
+
+          def move_unique(f,folder):
+              target = folder / f.name
+              assert not target.exists(), target
+              f.rename(target)
+
+          def combine(first,others):
+              for out in others:
+                  assert XML.parse(out/'PrecompiledApp.config').getroot().get('updatable') == 'false'
+                  if (out/'Areas').exists():
+                      for folder in list((out/'Areas').iterdir()):
+                          move_unique(folder,first/'Areas')
+                  dlls = set()
+                  for f in list((out/'bin').glob('*.compiled')):
+                      m = XML.parse(f).getroot().attrib
+                      if m.get('virtualPath','').lower().endswith('.cshtml'):
+                          assert m['virtualPath'].lower().startswith('/areas/')
+                          assert m['assembly'].lower().startswith('app_web_')
+                          dlls.add(m['assembly'])
+                          move_unique(f,first/'bin')
+                  for name in dlls:
+                      move_unique(out/'bin'/(name+'.dll'),first/'bin')
+
+          def verify(out,expected):
+              assert XML.parse(out/'PrecompiledApp.config').getroot().get('updatable') == 'false'
+              mappings, dlls, rows = {}, set(), []
+              for f in (out/'bin').glob('*.compiled'):
+                  m = XML.parse(f).getroot().attrib
+                  name = m.get('virtualPath','').lower()
+                  if name.endswith('.cshtml'):
+                      assert name not in mappings
+                      mappings[name] = m['type']
+                      dlls.add(m['assembly'].lower())
+                      rows.append('|'.join([m['virtualPath'],m['type'],m['assembly']]))
+              assert mappings.keys() == expected, list(expected-mappings.keys())[:5]
+              assert dlls == {f.stem.lower() for f in (out/'bin').glob('App_Web_*.dll')}
+              reference = root/'types.json'
+              if not reference.exists():
+                  reference.write_text(json.dumps(mappings))
+              assert mappings == json.loads(reference.read_text())
+              catalog = root/'catalog.txt'
+              catalog.write_text('\n'.join(rows),encoding='utf-8')
+              subprocess.run([str(probe),str(out),str(catalog),str(len(expected))],check=True,timeout=100)
+              return len(dlls)
+
+          def key():
+              h = hashlib.sha256(b'fixture-v1|/|-c|net48|mvc530')
+              h.update(str(release).encode())
+              h.update(hashlib.sha256(exe.read_bytes()).digest())
+              for folder,dirs,names in os.walk(site):
+                  dirs.sort()
+                  for filename in sorted(names):
+                      f = Path(folder) / filename
+                      h.update(f.relative_to(site).as_posix().encode()+b'\0')
+                      h.update(hashlib.sha256(f.read_bytes()).digest())
+              return h.hexdigest()
+
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+
+          def archive(out,path):
+              with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_STORED) as z:
+                  for folder,dirs,names in os.walk(out):
+                      for filename in names:
+                          f = Path(folder) / filename
+                          z.write(f, f.relative_to(out).as_posix())
+              return digest(path)
+
+          def summary(s):
+              print(s,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a', encoding='utf-8') as notes:
+                  print(s,file=notes)
+
+          if len(sys.argv) == 1:
+              expected = generate_areas(site)
+              make_probe()
+              (site/'Web.config').write_text(config)
+              warm = root/'warm'
+              generate(warm,2,32)
+              (warm/'Web.config').write_text(config)
+              native(warm,root/'warmout')
+              (root/'ready').write_text(json.dumps(sorted(expected)))
+              summary('## MVC 5.3.0, target 4.8, 5,000 routes, 5,101 Razor files\n\nSeconds on the same Windows runner. Clean time includes any splitting and recombination. Checks compare path and type and resolve every mapping through System.Web. The ZIP step stores the full local package and hashes it. Fixture generation and controller build are excluded.\n\n|Workers|Clean|Checks|Input hash + ZIP + ZIP hash|Total|View DLLs|\n|---:|---:|---:|---:|---:|---:|')
+          else:
+              expected = set(json.loads((root/'ready').read_text()))
+              count = int(sys.argv[1])
+              label = sys.argv[2]
+              out = root / label
+              start = clock()
+              if count == 1:
+                  times = [native(site,out)]
+              else:
+                  with ThreadPoolExecutor(max_workers=count) as pool:
+                      parts = list(pool.map(lambda i: split_compile(i,count,label), range(count)))
+                  times = [s for part,s in parts]
+                  parts[0][0].rename(out)
+                  combine(out,[part for part,s in parts[1:]])
+              built = clock()
+              print('CLEAN',count,built-start,'processes',times,flush=True)
+              n = verify(out,expected)
+              checked = clock()
+              k = key()
+              path = root / (label+'.zip')
+              d = archive(out,path)
+              elapsed = clock()-start
+              summary(f'|{count}|{built-start:.3f}|{checked-built:.3f}|{elapsed-(checked-start):.3f}|{elapsed:.3f}|{n}|')
+              print('RESULT',json.dumps(dict(label=label,clean=built-start,verified=checked-start,total=elapsed,dlls=n,zip_bytes=path.stat().st_size)),flush=True)
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+                  print(f'timing={built-start:.3f}s clean, {checked-start:.3f}s checked, {elapsed:.3f}s packaged',file=f)
+              if label == 'baseline':
+                  manifest = root / 'local.json'
+                  manifest.write_text(json.dumps(dict(key=k,digest=d,file=path.name)))
+                  hits = []
+                  for i in range(5):
+                      t = clock()
+                      meta = json.loads(manifest.read_text())
+                      assert key() == meta['key']
+                      assert digest(root/meta['file']) == meta['digest']
+                      hits.append(clock()-t)
+                  test = site/'Areas/Area05/Views/Section02/Page07.cshtml'
+                  old = test.read_bytes()
+                  test.write_bytes(old.replace(b'Field 0',b'Field X'))
+                  assert key() != k
+                  test.write_bytes(old)
+                  assert key() == k
+                  median = statistics.median(hits)
+                  print('HITS',hits,'median',median,'ratio',elapsed/median,flush=True)
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as notes:
+                      print(f'\nLocal reuse of the identical preverified ZIP, including rehashing inputs and the ZIP on each hit. Five timings {hits}, median {median:.3f}s, {elapsed/median:.2f}x vs building and packaging again. Same-length view edit missed. Reuse performs no compilation, extraction, network transfer or new runtime checks. Valid only for this fixed local environment.\n\n|Workers|Clean|Checks|Input hash + ZIP + ZIP hash|Total|View DLLs|\n|---:|---:|---:|---:|---:|---:|',file=notes)
+          '''
+          Path('measure.py').write_text(source, encoding='utf-8')
+          exec(compile(source,'measure.py','exec'))
+      - name: One standard x64 compile and five local cache hits
+        id: run1
+        shell: cmd
+        run: python measure.py 1 baseline
+      - name: Four simultaneous x64 processes, previous result ${{ steps.run1.outputs.timing }}
+        id: run2
+        shell: cmd
+        run: python measure.py 4 four
+      - name: Two simultaneous x64 processes, previous result ${{ steps.run2.outputs.timing }}
+        id: run3
+        shell: cmd
+        run: python measure.py 2 two
+      - name: One standard x64 compile again, previous result ${{ steps.run3.outputs.timing }}
+        id: run4
+        shell: cmd
+        run: python measure.py 1 repeat

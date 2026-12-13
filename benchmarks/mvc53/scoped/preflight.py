@@ -81,15 +81,28 @@ for cases in (2,13):
             (dest/'0.compiled').unlink()
             must_reject(lambda:check_build(out,set(views),work))
             (dest/'0.compiled').write_bytes(intact)
-            for file in dest.glob('App_Web_*.dll'):
+            put(dest/'App_global.asax.compiled','<preserve virtualPath="/global.asax" assembly="App_global.asax" type="ASP.global_asax"/>')
+            (dest/'Sample.dll').touch()
+            (dest/'App_global.asax.dll').touch()
+            plan=merger['prepare_catalog'](out)
+            assert len(plan[0])==len(groups)
+            assert len(plan[0])+len(plan[1])==len(views)
+            native_inputs=list(dest.glob('*.compiled'))
+            names=[XML.parse(f).getroot().get('assembly').lower() for f in native_inputs]
+            assert len(names)==len(groups)+1==len(set(names))
+            assert set(names)=={f.stem.lower() for f in dest.glob('App_*.dll')}
+            for file in dest.glob('App_*.dll'):
                 file.unlink()
-            for file in list(dest.glob('*.compiled')):
+            for file in native_inputs:
                 m=XML.parse(file).getroot()
                 m.set('assembly','BenchmarkViews')
                 XML.ElementTree(m).write(file)
-            put(dest/'App_global.asax.compiled','<preserve virtualPath="/Global.asax" assembly="BenchmarkViews" type="ASP.global_asax"/>')
             (dest/'BenchmarkViews.dll').touch()
-            (dest/'Sample.dll').touch()
+            merger['finish_catalog'](out,*plan)
+            for file in dest.glob('*.compiled'):
+                orig=XML.parse(work/'before-merge-bin'/file.name).getroot()
+                orig.set('assembly','BenchmarkViews')
+                assert orig.attrib==XML.parse(file).getroot().attrib
             def test_merge():
                 return merger['inspect_merged'](out,set(views),work,{'bin/Sample.dll':'hash'})
             assert test_merge()==1

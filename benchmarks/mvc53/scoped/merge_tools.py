@@ -56,7 +56,67 @@ def prepare(tools,msbuild):
     print('MERGE_TOOL',json.dumps(details),flush=True)
     (folder/'tool.json').write_text(json.dumps(details))
 
+def prepare_catalog(out):
+    original=out.parent/'before-merge-bin'
+    binary=out/'bin'
+    binary.rename(original)
+    binary.mkdir()
+    representatives={}
+    deferred=[]
+    folders={}
+    for f in sorted(original.iterdir()):
+        if f.is_dir():
+            shutil.copytree(f,binary/f.name)
+            continue
+        if f.suffix.lower()=='.compiled':
+            data=f.read_bytes()
+            info=XML.fromstring(data).attrib
+            path=info.get('virtualPath','').lower()
+            if path.endswith('.cshtml'):
+                name=info['assembly']
+                key=name.lower()
+                assert key.startswith('app_web_') and (original/(name+'.dll')).is_file()
+                folders.setdefault(key,set()).add(path.rsplit('/',1)[0])
+                if key in representatives:
+                    deferred.append((f.name,key,data))
+                    continue
+                representatives[key]=(f.name,info['virtualPath'],info['type'])
+        shutil.copyfile(f,binary/f.name)
+    assert set(representatives)=={f.stem.lower() for f in binary.glob('App_Web_*.dll')}
+    assert len(representatives)>0
+    print('MERGE_CATALOG',len(representatives),'distinct view DLLs',len(deferred),'additional mappings',
+          sum(len(v)>1 for v in folders.values()),'DLLs spanning several folders',flush=True)
+    return representatives,deferred
+
+def finish_catalog(out,representatives,deferred):
+    binary=out/'bin'
+    merged={}
+    for key,(filename,path,typename) in representatives.items():
+        info=XML.parse(binary/filename).getroot().attrib
+        assert info['virtualPath']==path and info['type']==typename
+        assert info['assembly'].split(',')[0].lower()==NAME.lower()
+        merged[key]=info['assembly']
+    for filename,key,data in deferred:
+        tree=XML.fromstring(data)
+        assert tree.get('assembly').lower()==key
+        tree.set('assembly',merged[key])
+        with (binary/filename).open('xb') as stream:
+            XML.ElementTree(tree).write(stream,encoding='utf-8',xml_declaration=True)
+    assert {f.name for f in binary.glob('*.compiled')}=={f.name for f in (out.parent/'before-merge-bin').glob('*.compiled')}
+
 def run(tools,out):
+    start=time.perf_counter()
+    representatives,deferred=prepare_catalog(out)
+    result=invoke_sdk(tools,out)
+    finish_catalog(out,representatives,deferred)
+    result['sdkSeconds']=result['seconds']
+    result['seconds']=time.perf_counter()-start
+    result['viewAssemblies']=len(representatives)
+    result['viewMappings']=len(representatives)+len(deferred)
+    print('MERGE_INCLUDING_CATALOG',json.dumps(result),flush=True)
+    return result
+
+def invoke_sdk(tools,out):
     details=json.loads((tools/'merge/tool.json').read_text())
     tool=Path(details['tool'])
     assert sha(tool)==details['toolHash']

@@ -1,4 +1,4 @@
-name: MVC 5.3 clean builds merged to one assembly
+name: MVC 5.3 single assembly with unique merge inputs
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']

@@ -1,0 +1,54 @@
+name: Check the published compiler source and standalone benchmark
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-fork-runner-check.yml']
+permissions: {}
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - name: Build and verify both orders using published sources in a path with spaces
+        shell: python
+        run: |
+          from pathlib import Path
+          source = r'''
+          import hashlib, subprocess, sys, urllib.request, time
+          from pathlib import Path
+          source = 'https://raw.githubusercontent.com/marafiq/BenchmarksPerformanceIssues/86f5bbf258c36e09dff11393abc094fdf23f3cd4/benchmarks/mvc53/'
+          files = {
+              "aspnet_compiler/CompilerResources.resx": "91b8dd3ab2721b88156ef603936ea423da15e10a",
+              "aspnet_compiler/DataAnnotationsResources.Designer.cs": "8bf9279b3130c53db7677ec2233c70840f8ac7b5",
+              "aspnet_compiler/LICENSE.txt": "232e566b5f8a015c770c3fc41730593fb0758ef4",
+              "aspnet_compiler/ParallelBuild.cs": "1e4e40a61fb3c0ce6034367285cbeb443b9e588d",
+              "aspnet_compiler/Release.csproj": "03b3beb666a6509d610a3340614c68b9288235c6",
+              "aspnet_compiler/aspnet_compiler.cs": "6a540a17262a337a8e3e0a835eca5c3ec0352189",
+              "benchmark_fork.py": "e9e6d64556338ded6a12624d3bc2f8e64649923a"
+          }
+          base = Path.cwd()/'compiler smoke'
+          base.mkdir()
+          for name,sha in files.items():
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(source+name,timeout=45) as r:
+                          data = r.read()
+                      break
+                  except OSError:
+                      if attempt==2: raise
+                      time.sleep(2)
+              assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==sha
+              target = base/name
+              target.parent.mkdir(parents=True,exist_ok=True)
+              target.write_bytes(data)
+          subprocess.run([sys.executable,'benchmark_fork.py','--quick','--keep'],check=True,cwd=base)
+          work = next(base.glob('mvc53-*'))/'AB/hierarchy'
+          exe = work/'upstream/aspnet_compiler/bin/Release/MvcCleanCompiler.exe'
+          dest = work/'rejected'
+          for options in [['-jobs','0'],['-jobs','4','-u'],['-jobs','4','-fixednames'],['-jobs','4','-x','Areas']]:
+              bad = subprocess.run([str(exe),'-nologo',*options,'-c','-v','/','-p',str(work/'A/web'),str(dest)])
+              assert bad.returncode and not dest.exists(),options
+          print('PASS. Unsupported options failed without publishing a destination.')
+          '''
+          Path('measure.py').write_text(source, encoding='utf-8')
+          exec(compile(source,'measure.py','exec'))

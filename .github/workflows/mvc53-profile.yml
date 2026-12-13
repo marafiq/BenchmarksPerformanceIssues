@@ -1,0 +1,436 @@
+name: Measure CSharpCodeProvider and Razor phases for a full precompile
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-profile.yml']
+permissions: {}
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      GROUPS_COUNT: '13'
+    steps:
+      - name: Measure stock provider calls in a separate diagnostic build
+        shell: python
+        run: |
+          from pathlib import Path
+          source = r'''
+          import io, json, os, platform, shutil, statistics, subprocess, tempfile, time, urllib.request, winreg, zipfile
+          import xml.etree.ElementTree as XML
+          from pathlib import Path
+
+          exe = Path(os.environ['SystemRoot']) / 'Microsoft.NET/Framework64/v4.0.30319/aspnet_compiler.exe'
+          assert exe.is_file()
+          with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full') as key:
+              release = winreg.QueryValueEx(key, 'Release')[0]
+          assert release >= 528040
+          print('Compiler', exe, 'Windows', platform.version(), 'framework release', release, 'logical CPUs', os.cpu_count(), flush=True)
+          root = Path(os.environ['RUNNER_TEMP']) / 'hierarchy'
+          root.mkdir(exist_ok=True)
+          libs = root / 'libs'
+          libs.mkdir(exist_ok=True)
+          for package,version,tfm in [('microsoft.aspnet.mvc','5.3.0','net45'), ('microsoft.aspnet.webpages','3.3.0','net45'), ('microsoft.aspnet.razor','3.3.0','net45'), ('microsoft.web.infrastructure','1.0.0','net40')]:
+              if (root / "ready").exists():
+                  continue
+              url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg'
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=40) as response:
+                          data = response.read()
+                      break
+                  except OSError:
+                      if attempt == 2:
+                          raise
+                      time.sleep(2)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  names = [n for n in z.namelist() if n.startswith('lib/') and n.count('/') == 2 and n.lower().endswith('.dll')]
+                  files = [n for n in names if n.split('/')[1] == tfm] or names
+                  assert files, package
+                  for name in files:
+                      (libs / Path(name).name).write_bytes(z.read(name))
+                      print(package, version, name)
+
+          viewconfig = """<configuration>
+          <configSections>
+          <sectionGroup name="system.web.webPages.razor" type="System.Web.WebPages.Razor.Configuration.RazorWebSectionGroup, System.Web.WebPages.Razor">
+          <section name="host" type="System.Web.WebPages.Razor.Configuration.HostSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          <section name="pages" type="System.Web.WebPages.Razor.Configuration.RazorPagesSection, System.Web.WebPages.Razor" requirePermission="false"/>
+          </sectionGroup>
+          </configSections>
+          <system.web.webPages.razor>
+          <host factoryType="System.Web.Mvc.MvcWebRazorHostFactory, System.Web.Mvc"/>
+          <pages pageBaseType="System.Web.Mvc.WebViewPage">
+          <namespaces><add namespace="System.Web.Mvc"/><add namespace="System.Web.Mvc.Html"/><add namespace="System.Web.Mvc.Ajax"/></namespaces>
+          </pages>
+          </system.web.webPages.razor>
+          </configuration>"""
+
+
+          import hashlib, sys
+          from concurrent.futures import ThreadPoolExecutor
+          clock = time.perf_counter
+          cases = int(os.environ['GROUPS_COUNT'])
+          pergroup = 4
+          controllers = 10 if cases==13 else 1
+          pages = 10
+          workers = min(4,cases)
+          count = cases*pergroup*controllers*pages
+          source = root/'web'
+          probe = root/'Probe.exe'
+          msbuild = Path(os.environ['ProgramFiles'])/'Microsoft Visual Studio/2022/Enterprise/MSBuild/Current/Bin/amd64/MSBuild.exe'
+          if not msbuild.exists():
+              vswhere = Path(os.environ['ProgramFiles(x86)'])/'Microsoft Visual Studio/Installer/vswhere.exe'
+              msbuild = Path(subprocess.check_output([str(vswhere),'-latest','-products','*','-requires','Microsoft.Component.MSBuild','-find',r'MSBuild\**\Bin\amd64\MSBuild.exe'],text=True).strip().splitlines()[0])
+          assert msbuild.is_file()
+          def put(f,s):
+              f.parent.mkdir(parents=True, exist_ok=True)
+              f.write_text(s,encoding='utf-8')
+          def digest(f):
+              with f.open('rb') as stream:
+                  return hashlib.file_digest(stream,'sha256').hexdigest()
+          def metadata(s):
+              return {f.relative_to(s).as_posix():digest(f) for f in s.rglob('*') if f.is_file()}
+          def generate():
+              put(source/'Web.config','<configuration><appSettings><add key="UnobtrusiveJavaScriptEnabled" value="true"/></appSettings><system.web><compilation debug="false" targetFramework="4.8"/><httpRuntime targetFramework="4.8"/></system.web></configuration>')
+              put(source/'Global.asax','<%@ Application Inherits="Bench.Application" Language="C#" %>')
+              put(source/'Views/Web.config',viewconfig)
+              put(source/'Views/Shared/_Site.cshtml',"""<!doctype html><html><head><title>@ViewBag.Title</title></head>
+          <body data-site="root">@Html.Partial("~/Views/Shared/_Nav.cshtml", (object)Model)
+          @RenderBody()
+          <footer>@RenderSection("Actions", required: true)</footer></body></html>""")
+              put(source/'Views/Shared/_Nav.cshtml','@model Bench.Row\n<nav data-id="@Model.Id">@Model.Name</nav>')
+              put(source/'Views/Shared/EditorTemplates/Entry.cshtml','@model System.String\n<div class="editor">@Html.TextBox("", Model)</div>')
+              put(source/'Views/Shared/DisplayTemplates/Value.cshtml','@model System.Int32\n<b class="value">@Model</b>')
+              code = ["""using System;
+          using System.Web.Mvc;
+          namespace Bench {
+              public sealed class Row {
+                  public int Id { get; set; }
+                  public string Name { get; set; }
+                  public int[] Items { get; set; }
+              }
+              public class Application : System.Web.HttpApplication {
+                  protected void Application_Start() { AreaRegistration.RegisterAllAreas(); }
+              }
+          }"""]
+              urls = []
+              for g in range(cases):
+                  group = f'Group{g:02d}'
+                  grp = source/'Areas'/group
+                  put(grp/'Views/Web.config',viewconfig)
+                  put(grp/'Views/Shared/_Group.cshtml','@{ Layout = "~/Views/Shared/_Site.cshtml"; }\n<div data-group="'+group+'">@RenderBody()</div>\n@section Actions {<span>group-'+group+'</span>@RenderSection("Actions", required: true)}')
+                  for a in range(pergroup):
+                      area = f'Area{a:02d}'
+                      key = group+'/'+area
+                      ns = 'Bench.Areas.'+group+'.'+area
+                      base = grp/area/'Views'
+                      put(base/'Web.config',viewconfig)
+                      put(base/'_ViewStart.cshtml','@{ Layout = "~/Areas/'+key+'/Views/Shared/_Area.cshtml"; }')
+                      put(base/'Shared/_Area.cshtml','@{ Layout = "~/Areas/'+group+'/Views/Shared/_Group.cshtml"; }\n<main data-area="'+key+'">@RenderBody()</main>\n@section Actions {<span>area-'+area+'</span>@RenderSection("Actions", required: true)}')
+                      put(base/'Shared/_Summary.cshtml','@model Bench.Row\n<aside>'+key+' @Model.Id</aside>')
+                      code.append('namespace '+ns+' { public class Registration : AreaRegistration { public override string AreaName { get { return "'+key+'"; } } public override void RegisterArea(AreaRegistrationContext ctx) {')
+                      members = []
+                      for c in range(controllers):
+                          ctrl = f'Section{c:02d}'
+                          members.append('public class '+ctrl+'Controller : Controller {')
+                          for k in range(pages):
+                              page = f'Page{k:02d}'
+                              route = key+'/'+ctrl+'/'+page
+                              urls.append(route)
+                              idx = len(urls)
+                              code.append('ctx.MapRoute("'+route.replace('/','_')+'", "'+route+'", new {controller="'+ctrl+'", action="'+page+'"}, new string[] {"'+ns+'"});')
+                              members.append('public ActionResult '+page+'() { return View("'+page+'", new Bench.Row { Id='+str(idx)+', Name="A & B <'+str(idx)+'>", Items=new int[]{ 3,5,7,11 } }); }')
+                              body = """@model Bench.Row
+          @{ ViewBag.Title = "ROUTE"; }
+          <h1>ROUTE</h1>
+          @Html.Partial("_Summary", (object)Model)
+          @using (Ajax.BeginForm("PAGE", "CTRL", new AjaxOptions { HttpMethod = "POST", UpdateTargetId = "details" })) {
+              @Html.HiddenFor(m => m.Id)
+              @Html.EditorFor(m => m.Name, "Entry")
+              @Html.ValidationMessageFor(m => m.Name)
+              <button type="submit">Update</button>
+          }
+          <div id="details">@Html.Partial("_DetailPAGE", (object)Model)</div>
+          @section Actions { <a href="#details">open-ROUTE</a> }
+          """.replace('ROUTE',route).replace('PAGE',page).replace('CTRL',ctrl)
+                              rows = [f'<label data-idx="{j}">Field {j} @Model.Name</label><span>@(Model.Id + {j})</span>' for j in range(36)]
+                              put(base/ctrl/(page+'.cshtml'),body+'\n'.join(rows))
+                              detail = """@model Bench.Row
+          <article data-detail="ROUTE">
+          @Html.DisplayFor(m => m.Id, "Value")
+          @if (Model.Id % 2 == 0) { <strong>even</strong> } else { <em>odd</em> }
+          <ul>@foreach (var item in Model.Items) { <li>@(item + Model.Id)</li> }</ul>
+          </article>
+          """.replace('ROUTE',route)
+                              more = [f'<div data-line="{j}">@Model.Name <small>@(Model.Id * {j+1})</small></div>' for j in range(24)]
+                              put(base/ctrl/('_Detail'+page+'.cshtml'),detail+'\n'.join(more))
+                          members.append('}')
+                      code.extend(['} }',*members,'}'])
+              put(root/'Application.cs','\n'.join(code))
+              assert len(set(urls))==count
+              put(root/'urls.txt','\n'.join(urls))
+              refs = ''.join('<Reference Include="'+f.stem+'"><HintPath>deps\\'+f.name+'</HintPath><Private>true</Private></Reference>' for f in libs.glob('*.dll'))
+              put(root/'Sample.csproj',"""<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+          <PropertyGroup><Configuration>Release</Configuration><OutputType>Library</OutputType><AssemblyName>Sample</AssemblyName><RootNamespace>Bench</RootNamespace>
+          <TargetFrameworkVersion>v4.8</TargetFrameworkVersion><OutputPath>web\\bin\\</OutputPath>
+          <Optimize>true</Optimize><DebugSymbols>false</DebugSymbols><DebugType>none</DebugType><Deterministic>true</Deterministic></PropertyGroup>
+          <ItemGroup><Compile Include="Application.cs"/><Reference Include="System"/><Reference Include="System.Core"/><Reference Include="System.Web"/>"""+refs+"""</ItemGroup>
+          <Import Project="$(MSBuildToolsPath)\\Microsoft.CSharp.targets"/></Project>""")
+              assert len(list(source.rglob('*.cshtml')))==2*count+cases*13+4
+          def make_probe():
+              host = root/'ProbeHost.cs'
+              host.write_text("""
+          using System;
+          using System.IO;
+          using System.Web.Compilation;
+          public sealed class ProbeHost : MarshalByRefObject {
+              private sealed class Request : System.Web.Hosting.SimpleWorkerRequest {
+                  public readonly System.Threading.ManualResetEvent Done = new System.Threading.ManualResetEvent(false);
+                  public int Status = 200;
+                  public string Mime = "";
+                  public override void SendStatus(int code, string description) { Status = code; base.SendStatus(code,description); }
+                  public override void SendKnownResponseHeader(int index, string value) {
+                      if (index==System.Web.HttpWorkerRequest.HeaderContentType) Mime=value;
+                      base.SendKnownResponseHeader(index,value);
+                  }
+                  public Request(string url,TextWriter writer) : base(url,"",writer) {}
+                  public override void EndOfRequest() {
+                      base.EndOfRequest();
+                      Done.Set();
+                  }
+              }
+              public string Render(string url) {
+                  using (var w = new StringWriter()) {
+                      var req = new Request(url,w);
+                      System.Web.HttpRuntime.ProcessRequest(req);
+                      if (!req.Done.WaitOne(30000)) throw new Exception("Request timeout " + url);
+                      req.Done.Dispose();
+                      string text = w.ToString();
+                      if (req.Status!=200 || !req.Mime.StartsWith("text/html", StringComparison.OrdinalIgnoreCase)) {
+                          Console.WriteLine("Failed response " + req.Status + " " + req.Mime + " " + text.Substring(0,Math.Min(text.Length,1800)));
+                          throw new Exception("HTTP failure " + url);
+                      }
+                      return req.Status + "|" + req.Mime + "|" + text;
+                  }
+              }
+              public int CompareAll(string list, string output) {
+                  int n = 0;
+                  var routes = System.Web.Routing.RouteTable.Routes;
+                  using (var sha = System.Security.Cryptography.SHA256.Create())
+                  using (var file = new StreamWriter(output,false)) {
+                      foreach (string url in File.ReadAllLines(list)) {
+                          string html = Render(url);
+                          string[] path = url.Split('/');
+                          string key = path[0]+"/"+path[1];
+                          n++;
+                          foreach (string token in new string[] { "<title>"+url+"</title>", "<h1>"+url+"</h1>",
+                              "data-site=\\"root\\"", "data-group=\\""+path[0]+"\\"", "data-area=\\""+key+"\\"",
+                              "data-detail=\\""+url+"\\"", "open-"+url+"</a>", "group-"+path[0]+"</span>", "area-"+path[1]+"</span>",
+                              "<aside>"+key+" "+n+"</aside>", "<b class=\\"value\\">"+n+"</b>", "class=\\"editor\\"", "data-ajax=\\"true\\"",
+                              "A &amp; B &lt;"+n+"&gt;", (n%2==0 ? "<strong>even</strong>" : "<em>odd</em>"),
+                              "<li>"+(11+n)+"</li>", "Field 35", "data-line=\\"23\\"" }) {
+                              if (!html.Contains(token)) {
+                                  Console.WriteLine("Missing " + token + " in " + html.Substring(0,Math.Min(1400,html.Length)));
+                                  throw new Exception("Model or view mismatch " + url);
+                              }
+                          }
+                          file.WriteLine(url+" "+Convert.ToBase64String(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(html))));
+                          if (n%500==0) Console.WriteLine("Rendered " + n);
+                      }
+                  }
+                  Console.WriteLine("Registered " + routes.Count + " rendered " + n);
+                  if (routes.Count!=n) throw new Exception("Unexpected route count");
+                  return n;
+              }
+              public int Check(string catalog) {
+                  int n = 0;
+                  foreach (var entry in File.ReadAllLines(catalog)) {
+                      var item = entry.Split('|');
+                      var t = BuildManager.GetCompiledType("~" + item[0]);
+                      if (t == null || t.FullName != item[1] || !String.Equals(t.Assembly.GetName().Name, item[2], StringComparison.OrdinalIgnoreCase))
+                          throw new Exception("Mapping mismatch at " + item[0]);
+                      n++;
+                  }
+                  return n;
+              }
+          }""")
+              runner = root / 'Probe.cs'
+              runner.write_text("""
+          using System;
+          using System.IO;
+          using System.Web.Hosting;
+          class Probe {
+              static int Main(string[] args) {
+                  var host = (ProbeHost)ApplicationHost.CreateApplicationHost(
+                      typeof(ProbeHost), "/", Path.GetFullPath(args[0]) + Path.DirectorySeparatorChar);
+                  int n = host.Check(args[1]);
+                  Console.WriteLine("Resolved " + n + " precompiled types");
+                  if (n != Int32.Parse(args[2])) return 1;
+                  return host.CompareAll(args[3],args[4]) == Int32.Parse(args[5]) ? 0 : 2;
+              }
+          }""")
+              csc = exe.with_name('csc.exe')
+              probelib = root / 'ProbeHost.dll'
+              subprocess.run([str(csc),'-nologo','-target:library','-r:System.Web.dll','-out:'+str(probelib),str(host)],check=True)
+              subprocess.run([str(csc),'-nologo','-platform:x64','-r:System.Web.dll','-r:'+str(probelib),'-out:'+str(probe),str(runner)],check=True)
+
+              for dep in libs.glob('*.dll'):
+                  shutil.copy2(dep,root/dep.name)
+
+          def native(src,dest,clean=True):
+              start = clock()
+              r = subprocess.run([str(exe),'-nologo',*(['-c'] if clean else []),'-v','/','-p',str(src),str(dest)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',timeout=1200)
+              if r.returncode:
+                  print(r.stdout[:3500], flush=True)
+                  r.check_returncode()
+              return clock()-start
+
+          def move_unique(f,folder):
+              target = folder / f.name
+              assert not target.exists(), target
+              f.rename(target)
+
+          def split_compile(i,count,label,app):
+              src = app.parent / f'in{i}'
+              out = app.parent / f'out{i}'
+              shutil.copytree(app/'bin',src/'bin')
+              for f in ['Web.config','Global.asax']:
+                  shutil.copyfile(app/f,src/f)
+              if i == 0:
+                  shutil.copytree(app/'Views',src/'Views')
+              for area in sorted((app/'Areas').iterdir())[i::count]:
+                  shutil.copytree(area,src/'Areas'/area.name)
+              return out,native(src,out)
+
+          def combine(first,others):
+              for out in others:
+                  assert XML.parse(out/'PrecompiledApp.config').getroot().get('updatable') == 'false'
+                  if (out/'Areas').exists():
+                      for folder in list((out/'Areas').iterdir()):
+                          move_unique(folder,first/'Areas')
+                  dlls = set()
+                  for f in list((out/'bin').glob('*.compiled')):
+                      m = XML.parse(f).getroot().attrib
+                      if m.get('virtualPath','').lower().endswith('.cshtml'):
+                          assert m['virtualPath'].lower().startswith('/areas/')
+                          assert m['assembly'].lower().startswith('app_web_')
+                          dlls.add(m['assembly'])
+                          move_unique(f,first/'bin')
+                  for name in dlls:
+                      move_unique(out/'bin'/(name+'.dll'),first/'bin')
+
+
+
+          def emit(msg):
+              print(msg,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+                  print(msg,file=f)
+          def timer(s):
+              with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as f:
+                  print('timing='+s,file=f)
+          def restore_and_build(work):
+              app = work/'web'
+              shutil.copytree(source,app)
+              shutil.copytree(libs,work/'deps')
+              for name in ['Sample.csproj','Application.cs']:
+                  shutil.copy2(root/name,work/name)
+              assert not (app/'bin').exists() and not (work/'obj').exists()
+              subprocess.run([str(msbuild),str(work/'Sample.csproj'),'/t:Rebuild','/p:Configuration=Release','/p:UseSharedCompilation=false','/nr:false','/nologo','/v:minimal'],check=True,timeout=240)
+              assert (app/'bin/Sample.dll').is_file()
+              for dll in libs.glob('*.dll'):
+                  assert digest(dll)==digest(app/'bin'/dll.name)
+              return app
+
+          def check_build(out,expected,work):
+              assert XML.parse(out/'PrecompiledApp.config').getroot().get('updatable')=='false'
+              table, assemblies, rows = {},set(),[]
+              for f in (out/'bin').glob('*.compiled'):
+                  m = XML.parse(f).getroot().attrib
+                  k = m.get('virtualPath','').lower()
+                  if k.endswith('.cshtml'):
+                      assert k not in table and m['type']
+                      assert (out/'bin'/(m['assembly']+'.dll')).is_file()
+                      table[k] = m['type']
+                      assemblies.add(m['assembly'].lower())
+                      rows.append('|'.join([m['virtualPath'],m['type'],m['assembly']]))
+              assert table.keys()==expected, list(expected-table.keys())[:4]
+              assert assemblies=={f.stem.lower() for f in (out/'bin').glob('App_Web_*.dll')}
+              for f in out.rglob('*.cshtml'):
+                  assert f.stat().st_size < 250 and b'@' not in f.read_bytes()
+              put(work/'types.json',json.dumps(table,sort_keys=True))
+              put(work/'catalog.txt','\n'.join(rows))
+              return len(assemblies)
+
+
+          def setup_profile(work,app):
+              put(work/'Profile.cs',"""
+          using System;
+          using System.CodeDom;
+          using System.CodeDom.Compiler;
+          using System.Diagnostics;
+          using System.IO;
+          using System.Web.WebPages.Razor;
+          using System.Threading;
+          [assembly:System.Web.PreApplicationStartMethod(typeof(Watch.Startup),"Init")]
+          namespace Watch {
+          public static class Startup {
+              internal static long razorTicks, domTicks, calls, units;
+              [ThreadStatic] static long start;
+              public static void Init() {
+                  RazorBuildProvider.CompilingPath += (sender,e) => { start = Stopwatch.GetTimestamp(); };
+                  RazorBuildProvider.CodeGenerationCompleted += (sender,e) => {
+                      if(start!=0) {
+                          Interlocked.Add(ref razorTicks,Stopwatch.GetTimestamp()-start);
+                          Interlocked.Increment(ref calls);
+                          start=0;
+                      }
+                  };
+              }
+          }
+          public sealed class Provider : Microsoft.CSharp.CSharpCodeProvider {
+              public override void GenerateCodeFromCompileUnit(CodeCompileUnit u,TextWriter w,CodeGeneratorOptions o) {
+                  long t=Stopwatch.GetTimestamp();
+                  base.GenerateCodeFromCompileUnit(u,w,o);
+                  Interlocked.Add(ref Startup.domTicks,Stopwatch.GetTimestamp()-t);
+                  Interlocked.Increment(ref Startup.units);
+              }
+              public override CompilerResults CompileAssemblyFromFile(CompilerParameters options,params string[] files) {
+                  long t=Stopwatch.GetTimestamp();
+                  var result=base.CompileAssemblyFromFile(options,files);
+                  long ticks = Stopwatch.GetTimestamp()-t;
+                  string row = String.Join(",",new object[] { Stopwatch.Frequency,ticks,files.Length, Startup.calls,Startup.razorTicks,Startup.units,Startup.domTicks,Path.GetFileName(options.OutputAssembly) });
+                  File.AppendAllText(Environment.GetEnvironmentVariable("PROFILE_PATH"),row+Environment.NewLine);
+                  return result;
+              }
+          }
+          }""")
+              libs_args=['-r:'+str(f) for f in (app/'bin').glob('*.dll')]
+              subprocess.run([str(exe.with_name('csc.exe')),'-nologo','-optimize+','-target:library','-out:'+str(app/'bin/Watch.dll'),'-r:System.Web.dll','-r:Microsoft.CSharp.dll',*libs_args,str(work/'Profile.cs')],check=True)
+              cfg = app/'Web.config'
+              put(cfg,cfg.read_text().replace('</configuration>','<system.codedom><compilers><compiler language="c#;cs;csharp" extension=".cs" warningLevel="4" type="Watch.Provider, Watch"/></compilers></system.codedom></configuration>'))
+              os.environ['PROFILE_PATH']=str(work/'timings.csv')
+
+          def diagnose():
+              work = root/'profile'
+              work.mkdir()
+              app = restore_and_build(work)
+              setup_profile(work,app)
+              out = work/'compiled'
+              elapsed = native(app,out)
+              expected = {'/'+p.relative_to(app).as_posix().lower() for p in app.rglob('*.cshtml')}
+              assemblies = check_build(out,expected,work)
+              rows=[s.split(',') for s in (work/'timings.csv').read_text().splitlines()]
+              durations=[int(r[1])/int(r[0]) for r in rows]
+              razor= max(int(r[4])/int(r[0]) for r in rows)
+              code=max(int(r[6])/int(r[0]) for r in rows)
+              result = dict(full_precompile=elapsed, provider_calls=len(rows), view_dlls=assemblies, compiler_total=sum(durations), compiler_median=statistics.median(durations), compiler_sources=sum(int(r[2]) for r in rows), razor_calls=max(int(r[3]) for r in rows), razor_seconds=razor, codedom_units=max(int(r[5]) for r in rows), codedom_seconds=code, remaining=elapsed-razor-code-sum(durations))
+              emit('## Diagnostic only, single clean x64 compiler on the generated MVC site\n\n~~~\n'+json.dumps(result,indent=2)+'\n~~~')
+              print('PROFILE',json.dumps(result),flush=True)
+              assert result['razor_calls']==len(expected) and len(rows)>=assemblies
+          generate()
+          put(root/'ready','test')
+          diagnose()
+          '''
+          Path('measure.py').write_text(source, encoding='utf-8')
+          exec(compile(source,'measure.py','exec'))

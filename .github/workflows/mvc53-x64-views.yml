@@ -1,4 +1,4 @@
-name: MVC 5.3 x64 default vs fixed names on 5000 routes
+name: Time x64 precompilation and ASP.NET merges on 5000 MVC routes
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -154,7 +154,7 @@ jobs:
               flags = ['-fixednames'] if mode == 'fixed' else []
               args = [str(exe), '-nologo', '-c', *flags, '-v', '/', '-p', str(site), str(dest)]
               start = time.perf_counter()
-              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=1680)
+              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=720)
               seconds = time.perf_counter() - start
               if result.returncode:
                   print(result.stdout[:4000])
@@ -175,43 +175,85 @@ jobs:
 
           site = root / 'app'
           import sys
+          def tools():
+              sdk = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft SDKs/Windows'
+              merge = list(sdk.rglob('aspnet_merge.exe'))
+              if not merge:
+                  vs = Path(os.environ['ProgramFiles']) / 'Microsoft Visual Studio/2022'
+                  merge = list(vs.rglob('aspnet_merge.exe'))
+              assert merge, 'Windows SDK merge tool missing'
+              merge.sort(key=lambda x: ('4.8' in str(x), 'x64' in str(x).lower(), str(x)), reverse=True)
+              print('MERGER', merge[0],flush=True)
+              return merge[0]
+
+          def stats(folder, reference):
+              b = folder / 'bin'
+              dlls = list(b.glob('*.dll'))
+              files = list(b.glob('*.compiled'))
+              mapping, assemblies = {}, set()
+              for f in files:
+                  node = XML.parse(f).getroot()
+                  p = node.get('virtualPath','').lower().replace('\\','/')
+                  if p.endswith('.cshtml'):
+                      assert p not in mapping
+                      name = node.attrib['assembly'].split(',')[0]
+                      assert (b / (name + '.dll')).is_file(), name
+                      mapping[p] = node.get('type')
+                      assemblies.add(name)
+              assert mapping == reference, (len(mapping),len(reference))
+              assert XML.parse(folder / 'PrecompiledApp.config').getroot().get('updatable') == 'false'
+              return dict(view_dlls=len(assemblies), total_bin_dlls=len(dlls), compiled_files=len(files), mapped_views=len(mapping), dll_bytes=sum(d.stat().st_size for d in dlls))
+
+          merger = tools()
           if len(sys.argv) == 1:
               expected = generate_areas(site)
-              check = root / 'warmup'
-              run(check, generate(check, 2, 32), 'warmup', 0)
+              run(root / 'warmup', generate(root / 'warmup', 2, 32), 'warmup', 0)
               (root / 'ready').write_text(json.dumps(sorted(expected)))
-              with open(os.environ['GITHUB_STEP_SUMMARY'],'a', encoding='utf-8') as notes:
-                  print('## x64 aspnet_compiler on target 4.8 with MVC 5.3.0\n\n50 areas, 500 controllers, 5,000 registered routes. 5,000 main pages + 50 shared partials + 50 start pages + 1 layout. Only fresh site precompilation is timed.\n\n|Run|Batch settings|Seconds|Mapped views|View assemblies|\n|---|---|---:|---:|---:|',file=notes)
-          else:
+          elif sys.argv[1] == 'build':
               expected = set(json.loads((root / 'ready').read_text()))
-              serial, mode = int(sys.argv[1]), sys.argv[2]
-              mapping, duration, n = run(site,expected,mode,serial)
-              reference = root / 'expected.json'
-              if serial == 1:
-                  reference.write_text(json.dumps(mapping))
-              assert mapping == json.loads(reference.read_text())
-              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as notes:
-                  print(f'|{serial}|{mode}|{duration:.3f}|{len(mapping)}|{n}|',file=notes)
+              mapping, duration, n = run(site,expected,'default',1)
+              (root / 'expected.json').write_text(json.dumps(mapping))
+              before = stats(root / 'app-out-1', mapping)
+              before['compile_seconds'] = duration
+              (root / 'before.json').write_text(json.dumps(before))
+              print('PREMERGE',json.dumps(before),flush=True)
               with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as out:
                   print(f'timing={duration:.3f}s with {n} view assemblies', file=out)
-              print('AREA_RESULT',json.dumps(dict(mode=mode,serial=serial,seconds=duration,views=len(mapping),assemblies=n)),flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as notes:
+                  print(f'## MVC 5.3 on 50 Areas with 5,101 CSHTML files\n\nClean Framework64 precompile in {duration:.3f} seconds. Merges use separate copies of the same output. Copy and mapping validation are excluded.\n\n|Mode|Merge seconds|Combined seconds|View DLLs|All bin DLLs|.compiled files|\n|---|---:|---:|---:|---:|---:|',file=notes)
+                  print(f"|None|0|{duration:.3f}|{n}|{before['total_bin_dlls']}|{before['compiled_files']}|",file=notes)
+          else:
+              mode = sys.argv[1]
+              assert mode in ['w','o']
+              dest = root / ('merge-' + mode)
+              shutil.copytree(root / 'app-out-1',dest)
+              start = time.perf_counter()
+              proc = subprocess.run([str(merger),str(dest), '-' + mode, 'BenchViews', '-nologo'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=750)
+              dt = time.perf_counter() - start
+              print('MERGE_STATUS',mode,dt,proc.returncode,proc.stdout[-2000:],flush=True)
+              proc.check_returncode()
+              after = stats(dest,json.loads((root / 'expected.json').read_text()))
+              before = json.loads((root / 'before.json').read_text())
+              combined = before['compile_seconds']+dt
+              after.update(mode=mode,merge_seconds=dt,total_seconds=combined)
+              print('MERGED',json.dumps(after),flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as notes:
+                  print(f"|-{mode}|{dt:.3f}|{combined:.3f}|{after['view_dlls']}|{after['total_bin_dlls']}|{after['compiled_files']}|",file=notes)
+              with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as out:
+                  print(f"timing={dt:.3f}s and {after['view_dlls']} view DLLs",file=out)
           '''
           Path('area_benchmark.py').write_text(source, encoding='utf-8')
           exec(compile(source,'area_benchmark.py','exec'))
-      - name: Pass 1 default
-        id: pass1
+      - name: Fresh default precompile
+        id: build
         shell: cmd
-        run: python area_benchmark.py 1 default
-      - name: Pass 2 fixed names, default was ${{ steps.pass1.outputs.timing }}
-        id: pass2
+        run: python area_benchmark.py build
+      - name: Merge pages (-w), compile was ${{ steps.build.outputs.timing }}
+        id: views
         shell: cmd
-        run: python area_benchmark.py 2 fixed
-      - name: Record default and fixed-name timings
-        shell: python
-        env:
-          BASELINE: ${{ steps.pass1.outputs.timing }}
-          FIXED: ${{ steps.pass2.outputs.timing }}
-        run: |
-          import os
-          print('Default', os.environ['BASELINE'])
-          print('Fixed names', os.environ['FIXED'])
+        run: python area_benchmark.py w
+      - name: Merge all (-o), page merge was ${{ steps.views.outputs.timing }}
+        id: allout
+        if: always() && steps.build.outcome == 'success'
+        shell: cmd
+        run: python area_benchmark.py o

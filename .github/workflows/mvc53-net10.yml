@@ -1,4 +1,4 @@
-name: MVC 5.3 clean builds with .NET 10 source merge
+name: MVC 5.3 clean builds with .NET 10 literal sharing
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -31,7 +31,7 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Build both tools and resolve two test pages on System.Web
         run: python -I benchmark.py --step
-      - name: .NET 10 source merge and full Framework verification
+      - name: .NET 10 within-build literal sharing, source merge and full verification
         id: net10
         run: python -I benchmark.py --step 0
       - name: Previous SDK merge and full verification, previous ${{ steps.net10.outputs.timing }}

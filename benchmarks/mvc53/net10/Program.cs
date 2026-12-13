@@ -50,8 +50,7 @@ internal static class Program
         var (inputs,staticFiles,app) = ReadSite(site);
         var jobs = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(12,Environment.ProcessorCount) };
         double scan = sw.Elapsed.TotalSeconds;
-        var pages = new Page[inputs.Length];
-        Parallel.For(0,pages.Length,jobs,i=>pages[i] = Views.Parse(site,inputs[i]));
+        var pages = LiteralFamilies.Generate(site,inputs,jobs);
         double generated = sw.Elapsed.TotalSeconds;
         var groups = pages.GroupBy(page=>page.Shape).Select(g=>g.ToArray()).ToArray();
         var sources = groups.SelectMany((g,i)=>Views.EmitGroup(g,i)).ToList();

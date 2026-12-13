@@ -32,14 +32,14 @@ static class Views
     private const char Slot = '\u0001';
     private const string ApplicationProperty = "protected global::ASP.global_asax ApplicationInstance { get { return (global::ASP.global_asax)Context.ApplicationInstance; } }";
     private const string Reserved = "__RazorBatch";
-    internal static Page Parse(string site, SourcePage src)
+    internal static Page Parse(SourcePage src, string text, out System.Web.Razor.Parser.SyntaxTree.Block document)
     {
-        string path = System.IO.Path.Combine(site, src.Path[1..]);
         bool start = System.IO.Path.GetFileName(src.Path).Equals("_ViewStart.cshtml", StringComparison.OrdinalIgnoreCase);
         var host = new RazorHost(src.Imports, start);
         var engine = new RazorTemplateEngine(host);
-        using var reader = new StreamReader(path, new UTF8Encoding(false, true));
+        using var reader = new StringReader(text);
         var result = engine.GenerateCode(reader,src.Name,"ASP",src.Path);
+        document = result.Document;
         if (!result.Success)
             throw new InvalidDataException(src.Path + " " + string.Join(" | ",result.ParserErrors.Select(e =>
                 $"line {e.Location.LineIndex + 1} {e.Message}")));

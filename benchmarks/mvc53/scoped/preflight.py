@@ -1,0 +1,89 @@
+"""Local structural tests. Requires the benchmark sources. Does not invoke a compiler."""
+import ast, hashlib, json, os, tempfile, xml.etree.ElementTree as XML
+from pathlib import Path
+
+here=Path(__file__).resolve().parent
+p=(here/'benchmark.py').read_text()
+original=(here.parent/'systemweb/benchmark.py').read_text()
+def funcs(text):
+    return {n.name:n for n in ast.parse(text).body if isinstance(n,ast.FunctionDef)}
+f=funcs(p)
+for name in ('generate','restore_and_build','check_build','digest','metadata'):
+    assert ast.dump(f[name])==ast.dump(funcs(original)[name]),name
+for name in ['put','digest','generate','check_build','compare']:
+    exec(compile(ast.Module(body=[f[name]],type_ignores=[]),name,'exec'))
+exec(p[p.index('viewconfig ='):p.index('import hashlib, sys')])
+def emit(s):
+    pass
+
+def must_reject(call):
+    try:
+        call()
+    except AssertionError:
+        return
+    raise RuntimeError('The fault was missed')
+
+def between(text, a, b):
+    return text.split(a,1)[1].split(b,1)[0]
+
+for a,b in [('private sealed class Request','public int CompareAll'),('foreach (string token','throw new Exception("Model or view mismatch " + url);'),('public int Check(string catalog)','    csc = exe.with_name')]:
+    assert between(p,a,b)==between(original,a,b)
+for cases in (2,13):
+    controllers=10 if cases==13 else 1
+    pages=10
+    pergroup=4
+    count=cases*pergroup*controllers*pages
+    with tempfile.TemporaryDirectory() as temp:
+        root=Path(temp)
+        source=root/'web'
+        libs=root/'libs'
+        generate()
+        views=['/'+f.relative_to(source).as_posix().lower() for f in source.rglob('*.cshtml')]
+        assert len(views)==len(set(views))==count*2+cases*13+4
+        assert len((root/'urls.txt').read_text().splitlines())==count
+        assert len(list(source.rglob('Web.config')))==cases*5+2
+        sizes={'/'+f.relative_to(source).as_posix().lower():f.stat().st_size for f in source.rglob('*.cshtml')}
+        views_index={path:index for index,path in enumerate(views)}
+        for label in 'AC':
+            work=root/label
+            out=work/'unpacked'
+            dest=out/'bin'
+            dest.mkdir(parents=True)
+            put(out/'PrecompiledApp.config','<precompiledApp updatable="false"/>')
+            groups={}
+            for path in views:
+                group=path.rsplit('/',1)[0] if label=='A' else path.split('/views/')[0]
+                groups.setdefault(group,[]).append(path)
+            assert len(groups)==(3+cases*(1+4*(controllers+2)) if label=='A' else cases*5+1)
+            workers=[[] for _ in range(4)]
+            loads=[0]*4
+            for group,items in sorted(groups.items(),key=lambda g:(-sum(sizes[x] for x in g[1]),g[0])):
+                i=min(range(4),key=lambda i:(loads[i],len(workers[i])))
+                workers[i].extend(items)
+                loads[i]+=sum(sizes[x] for x in items)
+            assert sorted(sum(workers,[]))==sorted(views)
+            print('Local inventory',label,count,len(views),len(groups),list(map(len,workers)),flush=True)
+            i=0
+            for k,items in enumerate(groups.values()):
+                asm='App_Web_'+str(k)
+                (dest/(asm+'.dll')).touch()
+                for path in items:
+                    put(dest/(str(i)+'.compiled'),f'<preserve virtualPath="{path}" assembly="{asm}" type="T{views_index[path]}"/>')
+                    i+=1
+            assert check_build(out,set(views),work)==len(groups)
+            for name in ('static.json','inputs.json'):
+                put(work/name,'{}')
+            put(work/'responses.txt','sample\n'*count)
+            put(work/'report.json',json.dumps(dict(dlls=len(groups),views=1,toZIP=2,total=3)))
+            (dest/'0.compiled').unlink()
+            must_reject(lambda:check_build(out,set(views),work))
+        if cases==2:
+            compare()
+            manifest=root/'C/groups.json'
+            parts=json.loads(manifest.read_text())
+            parts[0][0],parts[1][0]=parts[1][0],parts[0][0]
+            put(manifest,json.dumps(sorted(sorted(g) for g in parts)))
+            must_reject(compare)
+        else:
+            must_reject(compare)
+print('PASS. Local inventory and failure detection only.')

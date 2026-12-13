@@ -1,0 +1,11 @@
+using System.Web.Hosting;
+
+[assembly: System.Web.PreApplicationStartMethod(typeof(MvcScope.Startup), "Start")]
+
+namespace MvcScope {
+    public static class Startup {
+        public static void Start() {
+            HostingEnvironment.RegisterVirtualPathProvider(new MapPathBasedVirtualPathProvider());
+        }
+    }
+}

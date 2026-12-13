@@ -1,4 +1,4 @@
-name: MVC 5.3 x64 view precompile benchmark
+name: MVC 5.3 x64 same-runner folder and fixed-name comparison
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -7,15 +7,9 @@ permissions: {}
 jobs:
   benchmark:
     runs-on: windows-2022
-    timeout-minutes: 36
-    strategy:
-      fail-fast: false
-      matrix:
-        layout: [0, 30, 300]
-    env:
-      LAYOUT: ${{ matrix.layout }}
+    timeout-minutes: 45
     steps:
-      - name: Time fresh deployment compiles of generated MVC 5.3 views
+      - name: Compare 3,000 views on one Windows agent
         shell: python
         run: |
           import io, json, os, platform, shutil, statistics, subprocess, tempfile, time, urllib.request, winreg, zipfile
@@ -87,7 +81,7 @@ jobs:
               flags = ['-fixednames'] if mode == 'fixed' else []
               args = [str(exe), '-nologo', '-c', *flags, '-v', '/', '-p', str(site), str(dest)]
               start = time.perf_counter()
-              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=480)
+              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=1350)
               seconds = time.perf_counter() - start
               if result.returncode:
                   print(result.stdout[:4000])
@@ -106,26 +100,24 @@ jobs:
               assert mappings.keys() == expected, list(expected - mappings.keys())[:3]
               return mappings, seconds, len(assemblies)
 
-          summary = []
-          layout = int(os.environ['LAYOUT'])
-          cases = [(2,32,('fixed','default'),2)] if layout == 0 else [(layout,3000,('default','larger'),3)]
-          for folders, count, modes, pairs in cases:
-              site = root / f'views{count}-dirs{folders}'
-              expected = generate(site, folders, count)
-              first, _, _ = run(site, expected, 'warmup', 0)
-              samples = {mode: [] for mode in modes}
-              assemblies = {}
-              for i in range(pairs):
-                  for j, mode in enumerate(modes if i % 2 == 0 else modes[::-1]):
-                      mapping, duration, n = run(site, expected, mode, 1 + 2*i + j)
-                      assert first == mapping
-                      samples[mode].append(duration)
-                      assemblies[mode] = n
-              medians = {m: statistics.median(samples[m]) for m in modes}
-              row = dict(views=count, folders=folders, assemblies=assemblies, samples=samples, medians=medians, speedup=medians[modes[0]] / medians[modes[1]])
-              print('MEASURED', json.dumps(row),flush=True)
-              summary.append(row)
-          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as notes:
-              print('### Fresh x64 .NET Framework deployment compiles\n\nSynthetic Razor views, MVC 5.3.0, target 4.8. Timings in seconds exclude warmups. All runs check mapped paths, type names, assembly presence and the non-updateable marker.\n\n~~~json',file=notes)
-              print(json.dumps(summary,indent=2),file=notes)
-              print('~~~',file=notes)
+          views = 3000
+          sites = {}
+          expected = {}
+          for folders in (30,300):
+              sites[folders] = root / f'views{views}-dirs{folders}'
+              expected[folders] = generate(sites[folders], folders, views)
+          check = root / 'warmup'
+          run(check, generate(check, 2, 32), 'warmup', 0)
+          samples = []
+          reference = {}
+          plan = [(30,'default'), (300,'default'), (300,'default'), (30,'default'), (30,'fixed')]
+          for serial, (folders, mode) in enumerate(plan, 1):
+              mapping, duration, count = run(sites[folders], expected[folders], mode, serial)
+              if folders in reference:
+                  assert reference[folders] == mapping
+              reference[folders] = mapping
+              samples.append(dict(views=views, folders=folders, mode=mode, seconds=duration, assemblies=count))
+              print('DETAIL', json.dumps(samples[-1]), flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as notes:
+                  print(f'* {views} views / {folders} directories / {mode} — {duration:.3f}s, {count} mapped assemblies',file=notes)
+          print('MEASURED',json.dumps(samples),flush=True)

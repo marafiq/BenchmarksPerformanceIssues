@@ -164,22 +164,19 @@ jobs:
           using System.IO;
           using System.Web.Compilation;
           public sealed class ProbeHost : MarshalByRefObject {
+              private sealed class Request : System.Web.Hosting.SimpleWorkerRequest {
+                  public readonly System.Threading.ManualResetEvent Done = new System.Threading.ManualResetEvent(false);
+                  public Request(string url,TextWriter writer) : base(url,"",writer) {}
+                  public override void EndOfRequest() {
+                      base.EndOfRequest();
+                      Done.Set();
+                  }
+              }
               public string Render(string url) {
                   using (var w = new StringWriter()) {
-                      var req = new System.Web.Hosting.SimpleWorkerRequest(url,"",w);
-                      var ctx = new System.Web.HttpContext(req);
-                      System.Web.HttpContext.Current = ctx;
-                      var wrap = new System.Web.HttpContextWrapper(ctx);
-                      var routes = System.Web.Routing.RouteTable.Routes;
-                      if (routes.Count == 0) System.Web.Mvc.AreaRegistration.RegisterAllAreas();
-                      var route = routes.GetRouteData(wrap);
-                      if (route == null) throw new Exception("Route missing " + url);
-                      var rc = new System.Web.Routing.RequestContext(wrap,route);
-                      ctx.Request.RequestContext = rc;
-                      System.Web.IHttpHandler h = new System.Web.Mvc.MvcHandler(rc);
-                      h.ProcessRequest(ctx);
-                      ctx.Response.Flush();
-                      System.Web.HttpContext.Current = null;
+                      var req = new Request(url,w);
+                      System.Web.HttpRuntime.ProcessRequest(req);
+                      if (!req.Done.WaitOne(30000)) throw new Exception("Request timeout " + url);
                       return w.ToString();
                   }
               }
@@ -216,7 +213,7 @@ jobs:
           }""")
               csc = exe.with_name('csc.exe')
               probelib = root / 'ProbeHost.dll'
-              subprocess.run([str(csc),'-nologo','-target:library','-r:System.Web.dll','-r:'+str(libs/'System.Web.Mvc.dll'),'-out:'+str(probelib),str(host)],check=True)
+              subprocess.run([str(csc),'-nologo','-target:library','-r:System.Web.dll','-out:'+str(probelib),str(host)],check=True)
               subprocess.run([str(csc),'-nologo','-platform:x64','-r:System.Web.dll','-r:'+str(probelib),'-out:'+str(probe),str(runner)],check=True)
               shutil.copy2(probelib,site/'bin/ProbeHost.dll')
               for dep in libs.glob('*.dll'):
@@ -323,7 +320,7 @@ jobs:
           def rendercheck(tag,marker):
               for i,route in enumerate(routes,4):
                   html = (root/(tag+str(i)+'.html')).read_text(encoding='utf-8')
-                  assert '<html><body>' in html and '<h1>'+route+'</h1>' in html and '<aside>Sample</aside>' in html, html[:500]
+                  assert '<html><body>' in html and '<h1>'+route+'</h1>' in html and '<aside>Sample</aside>' in html, html[:1600]+html[-1400:]
                   assert html.count('class="row"')==72
                   assert '<label>Field '+(marker if i==4 else '0')+'</label>' in html
                   if tag != 'seed':

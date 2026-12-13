@@ -504,7 +504,7 @@ jobs:
                   (delta / 'bin' / name).rename(out / 'bin' / name)
 
 
-          def compare(source, work, item, replacement, exe, virtual, verify=None, prepare=False):
+          def compare(source, work, item, replacement, exe, virtual, verify=None, prepare=False, wait_seconds=0):
               require(not work.exists() and source != work and source not in work.parents,
                       "Use a new working folder outside the staged app.")
               require((source / 'bin').is_dir() and (source / 'Web.config').is_file()
@@ -516,10 +516,14 @@ jobs:
               require(select({item.as_posix(): 'x'}, {item.as_posix(): 'y'}) == item, 'Bad view path.')
               before = fingerprint(source)
               require(item.as_posix() in before, 'Use the exact case and name of an existing view.')
-              changed = replacement.read_bytes()
-              require(hashlib.sha256(changed).hexdigest() != before[item.as_posix()], 'View content is identical.')
+              if wait_seconds:
+                  require(prepare and wait_seconds > 0 and not replacement.exists(), 'Use a fresh incoming file and a positive timeout.')
+                  require(work not in replacement.parents and source not in replacement.parents, 'Keep incoming files outside the stage and scratch folders.')
+              else:
+                  changed = replacement.read_bytes()
+                  require(hashlib.sha256(changed).hexdigest() != before[item.as_posix()], 'View content is identical.')
               work.mkdir(parents=True)
-              app, candidate, clean = work / 'source', work / 'candidate', work / 'clean'
+              app, candidate, clean = work / 'source', work / ('pending' if wait_seconds else 'candidate'), work / 'clean'
               shutil.copytree(source, app)
               require(fingerprint(app) == before, 'Source changed during setup.')
               seed = invoke(exe, app, candidate, virtual)
@@ -538,6 +542,15 @@ jobs:
                           prior = clock()
                           worker = start_worker(tool, app, candidate, staged, delta, virtual, item.parent, log)
                           prep = clock() - prior
+                      if wait_seconds:
+                          deadline = clock()+wait_seconds
+                          (work / 'ready').write_text('Submit one replacement view using an atomic rename.', encoding='utf-8')
+                          print('READY', flush=True)
+                          while not replacement.is_file():
+                              require(clock() < deadline and worker.poll() is None, 'Timeout or compiler unavailable.')
+                              time.sleep(0.025)
+                          changed = replacement.read_bytes()
+                          require(hashlib.sha256(changed).hexdigest() != before[item.as_posix()], 'View content is identical.')
                       target = app / item
                       target.chmod(target.stat().st_mode | stat.S_IWRITE)
                       target.write_bytes(changed)
@@ -554,6 +567,8 @@ jobs:
                       patch(candidate, delta, old, new)
                       edit = clock() - start
                   finally:
+                      if wait_seconds:
+                          (work / 'ready').unlink(missing_ok=True)
                       if worker and worker.poll() is None:
                           worker.kill()
                           worker.wait()
@@ -561,6 +576,16 @@ jobs:
               require(types(updated) == types(original), "Output map changed.")
               require(fingerprint(app) == after, 'Input changed during edit processing.')
               checked_edit = clock() - start
+              if wait_seconds:
+                  if verify:
+                      subprocess.run([str(verify), str(candidate)], check=True, timeout=3600)
+                  result = dict(seed_seconds=seed, prepare_seconds=prep, edit_seconds=edit,
+                                edit_including_prep_seconds=prep+edit, edit_with_map_checks_seconds=checked_edit,
+                                views=len(updated), rebuilt=len(new), external_check='passed' if verify else 'not run')
+                  candidate.rename(work / 'candidate')
+                  (work / 'result.tmp').write_text(json.dumps(result, indent=2), encoding='utf-8')
+                  (work / 'result.tmp').rename(work / 'result.json')
+                  return result
               start = clock()
               standard = invoke(exe, app, clean, virtual)
               clean_time = clock() - start
@@ -588,12 +613,29 @@ jobs:
           replacement = root/'changed.cshtml'
           replacement.write_bytes(edited.read_bytes().replace(b'Field 0',b'Field C'))
           item = PurePosixPath(file)
-          for mode in ['prepared','invalid','cold']:
+          for mode in ['cold','prepared','waiting','repeat','invalid']:
               work = root/mode
               if mode=='invalid':
                   replacement.write_text('@model System.String\n<p>@Model.ThisDoesNotExist</p>')
               try:
-                  result = cmp.compare(site,work,item,replacement,exe,'/',prepare=mode!='cold')
+                  if mode=='waiting':
+                      inbox = root/'incoming.cshtml'
+                      def submit():
+                          started = clock()
+                          while not (work/'ready').exists():
+                              if clock()-started>75:
+                                  raise TimeoutError()
+                              time.sleep(0.05)
+                          other = root/'input.pending'
+                          shutil.copyfile(replacement,other)
+                          other.rename(inbox)
+                      with ThreadPoolExecutor(max_workers=1) as pool:
+                          task = pool.submit(submit)
+                          result = cmp.compare(site,work,item,inbox,exe,'/',prepare=True,wait_seconds=90)
+                          task.result()
+                      assert not (work/'clean').exists() and not (work/'ready').exists() and (work/'result.json').is_file()
+                  else:
+                      result = cmp.compare(site,work,item,replacement,exe,'/',prepare=mode!='cold')
               except ValueError as error:
                   if mode!='invalid' or 'Compilation failed' not in str(error):
                       raise
@@ -607,7 +649,8 @@ jobs:
               assert result['views']==205 and result['rebuilt']==10
               for name in ['candidate','clean']:
                   label = mode+name
-                  verify(work/name,expected,label)
+                  dest = (root/'prepared'/'clean') if mode=='waiting' and name=='clean' else work/name
+                  verify(dest,expected,label)
                   for j,url in enumerate(routes,4):
                       html = (root/(label+str(j)+'.html')).read_text(encoding='utf8')
                       assert '<h1>'+url+'</h1>' in html and '<html><body>' in html and '<aside>Sample</aside>' in html

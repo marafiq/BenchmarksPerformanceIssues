@@ -146,7 +146,7 @@ jobs:
               checker.unlink()
               expected = {'/' + v.relative_to(site).as_posix().lower() for v in site.rglob('*.cshtml')}
               assert len(expected) == 102*areas+1
-              print('AREAS',areas,'controllers',500,'routes',routes,'views',len(expected),'directories',len({v.parent for v in site.rglob('*.cshtml')}),flush=True)
+              print('AREAS',areas,'controllers',areas*10,'routes',routes,'views',len(expected),'directories',len({v.parent for v in site.rglob('*.cshtml')}),flush=True)
               return expected
 
 
@@ -219,6 +219,8 @@ jobs:
               subprocess.run([str(csc),'-nologo','-target:library','-r:System.Web.dll','-r:'+str(libs/'System.Web.Mvc.dll'),'-out:'+str(probelib),str(host)],check=True)
               subprocess.run([str(csc),'-nologo','-platform:x64','-r:System.Web.dll','-r:'+str(probelib),'-out:'+str(probe),str(runner)],check=True)
               shutil.copy2(probelib,site/'bin/ProbeHost.dll')
+              for dep in libs.glob('*.dll'):
+                  shutil.copy2(dep,root/dep.name)
 
           def native(src,dest,clean=True):
               start = clock()
@@ -442,7 +444,3 @@ jobs:
         id: run5
         shell: cmd
         run: python measure.py clean
-      - name: Rebuild without the clean flag to a fresh output, previous result ${{ steps.run5.outputs.timing }}
-        id: run6
-        shell: cmd
-        run: python measure.py warm

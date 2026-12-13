@@ -1,0 +1,347 @@
+{
+  "fixture": {
+    "routes": 5200,
+    "views": 10573,
+    "groups": 13,
+    "areas": 52,
+    "controllers": 520,
+    "viewAssemblies": 640,
+    "target": ".NET Framework 4.8",
+    "runtimeRelease": 533509,
+    "mvc": "5.3.0",
+    "razor": "3.3.0",
+    "expectedResponseDigest": "df998d686b56380be751e53d76783a98f897af84a3b1d9b13b9db27da74f1d17"
+  },
+  "upstream": "ec9fa9ae770d522a5b5f0607898044b7478574a3",
+  "source": "86f5bbf258c36e09dff11393abc094fdf23f3cd4",
+  "checks": "Both orders require all view types, routes, identical input hashes, content type, status and HTML, and negative controls.",
+  "diagnostic": {
+    "workflow": 49067678516,
+    "job": 150933742385,
+    "full_precompile": 171.8815739,
+    "provider_calls": 641,
+    "view_dlls": 640,
+    "compiler_total": 107.0220915,
+    "compiler_median": 0.1688247,
+    "compiler_sources": 11215,
+    "razor_calls": 10573,
+    "razor_seconds": 26.2153725,
+    "codedom_units": 11215,
+    "codedom_seconds": 3.4599996,
+    "remaining": 35.1841103
+  },
+  "stockComparison": {
+    "workflow": 49068223230,
+    "baseline": "installed x64 aspnet_compiler",
+    "candidate": "source fork with -jobs 4",
+    "runs": [
+      {
+        "job": 150935455909,
+        "order": "BA",
+        "records": [
+          {
+            "label": "B",
+            "parallel": true,
+            "processes": [
+              88.62040769999999
+            ],
+            "release": 4.867427300000031,
+            "views": 88.62041579999999,
+            "zip": 7.592090199999973,
+            "toZIP": 101.0799333,
+            "zipBytes": 11442213,
+            "sha256": "c13c661dc36aead95c94427dd0ebad2d419c6b0de560e176d5fb9b5d699ac73a",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 10.470038400000021,
+            "render": 154.56429069999996,
+            "total": 266.1142624
+          },
+          {
+            "label": "A",
+            "parallel": false,
+            "processes": [
+              174.8562743
+            ],
+            "release": 4.9338635000000295,
+            "views": 174.85629140000003,
+            "zip": 6.929265500000042,
+            "toZIP": 186.7194204000001,
+            "zipBytes": 11442491,
+            "sha256": "dc54d4ec942c6b7777187d53fc683b0db96b69cb28133dadcdbe10e71c4f44db",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 10.00563569999997,
+            "render": 149.04081469999994,
+            "total": 345.7658708
+          }
+        ],
+        "workers": [
+          "Worker 0 compiled 2644 views in 80455 ms",
+          "Worker 3 compiled 2642 views in 81117 ms",
+          "Worker 2 compiled 2643 views in 81374 ms",
+          "Worker 1 compiled 2644 views in 81375 ms"
+        ]
+      },
+      {
+        "job": 150935456213,
+        "order": "AB",
+        "records": [
+          {
+            "label": "A",
+            "parallel": false,
+            "processes": [
+              145.2538224
+            ],
+            "release": 3.4499347,
+            "views": 145.25383760000003,
+            "zip": 3.9704704999999763,
+            "toZIP": 152.6742428,
+            "zipBytes": 11442776,
+            "sha256": "b8860fe51002215712c0658c85233568e811a0492e635e55b2403e81e547891c",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 5.296590900000012,
+            "render": 114.23839699999996,
+            "total": 272.2092307
+          },
+          {
+            "label": "B",
+            "parallel": true,
+            "processes": [
+              54.86304660000002
+            ],
+            "release": 3.0674763999999755,
+            "views": 54.86305420000002,
+            "zip": 4.035894199999973,
+            "toZIP": 61.96642479999997,
+            "zipBytes": 11442433,
+            "sha256": "90287a9317a96ad07f25f3c1a9b40c56ff83324214dc16398b57de37d8e2358c",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 5.341961600000047,
+            "render": 119.3841976,
+            "total": 186.692584
+          }
+        ],
+        "workers": [
+          "Worker 1 compiled 2644 views in 49612 ms",
+          "Worker 3 compiled 2642 views in 49836 ms",
+          "Worker 2 compiled 2643 views in 49887 ms",
+          "Worker 0 compiled 2644 views in 50039 ms"
+        ]
+      }
+    ],
+    "mean": {
+      "release": {
+        "baseline": 4.191899100000015,
+        "fork": 3.9674518500000033,
+        "speedup": 1.0565721421420682,
+        "secondsSaved": 0.22444725000001142,
+        "percentSaved": 5.354309458450723
+      },
+      "views": {
+        "baseline": 160.05506450000001,
+        "fork": 71.741735,
+        "speedup": 2.2309895976170635,
+        "secondsSaved": 88.31332950000001,
+        "percentSaved": 55.176841655016794
+      },
+      "zip": {
+        "baseline": 5.449868000000009,
+        "fork": 5.813992199999973,
+        "speedup": 0.937371054608576,
+        "secondsSaved": -0.3641241999999636,
+        "percentSaved": -6.681339804926711
+      },
+      "toZIP": {
+        "baseline": 169.69683160000005,
+        "fork": 81.52317904999998,
+        "speedup": 2.081577700691986,
+        "secondsSaved": 88.17365255000007,
+        "percentSaved": 51.9595161080191
+      },
+      "packageChecks": {
+        "baseline": 7.651113299999992,
+        "fork": 7.906000000000034,
+        "speedup": 0.9677603465722183,
+        "secondsSaved": -0.25488670000004277,
+        "percentSaved": -3.3313674756331624
+      },
+      "render": {
+        "baseline": 131.63960584999995,
+        "fork": 136.97424414999998,
+        "speedup": 0.9610537124471511,
+        "secondsSaved": -5.334638300000023,
+        "percentSaved": -4.05245690729179
+      },
+      "total": {
+        "baseline": 308.98755074999997,
+        "fork": 226.4034232,
+        "speedup": 1.364765366100701,
+        "secondsSaved": 82.58412754999998,
+        "percentSaved": 26.727331683605048
+      }
+    }
+  },
+  "priorComparison": {
+    "workflow": 49068706549,
+    "baseline": "previous four-process driver",
+    "candidate": "source fork with -jobs 4",
+    "runs": [
+      {
+        "job": 150936990159,
+        "order": "AB",
+        "records": [
+          {
+            "label": "A",
+            "balancedFork": false,
+            "processes": [
+              91.99011969999992,
+              77.4511395999998,
+              77.50104439999996,
+              77.5557176999996
+            ],
+            "release": 5.375281399999949,
+            "views": 96.03366090000009,
+            "zip": 7.717515999999705,
+            "toZIP": 109.12645829999974,
+            "zipBytes": 11441850,
+            "sha256": "736bd1f998ba01bcf03bc1484e552702035cb6889edf7c13aa7234954d76e326",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 10.625326800000039,
+            "render": 160.92125420000002,
+            "total": 280.6730392999998
+          },
+          {
+            "label": "B",
+            "balancedFork": true,
+            "processes": [
+              81.62454160000016
+            ],
+            "release": 5.044790800000101,
+            "views": 81.62455090000003,
+            "zip": 7.573612400000002,
+            "toZIP": 94.24295410000013,
+            "zipBytes": 11442368,
+            "sha256": "94afb88798811eebf07fc12586fc1dc5b902b5a00a515b1967595314bc659a30",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 10.276472199999716,
+            "render": 156.37915840000005,
+            "total": 260.8985846999999
+          }
+        ],
+        "workers": [
+          "Worker 3 compiled 2642 views in 74102 ms",
+          "Worker 0 compiled 2644 views in 74219 ms",
+          "Worker 1 compiled 2644 views in 74228 ms",
+          "Worker 2 compiled 2643 views in 74427 ms"
+        ]
+      },
+      {
+        "job": 150936990277,
+        "order": "BA",
+        "records": [
+          {
+            "label": "B",
+            "balancedFork": true,
+            "processes": [
+              74.45806490000001
+            ],
+            "release": 4.266647500000005,
+            "views": 74.4580719,
+            "zip": 5.295901200000003,
+            "toZIP": 84.0206206,
+            "zipBytes": 11443350,
+            "sha256": "a467b7d12c3054304c087429dbf24b5ea2b9b440dbc3aeafa96f38d2b2a7283c",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 7.148049299999997,
+            "render": 124.3152239,
+            "total": 215.4838938
+          },
+          {
+            "label": "A",
+            "balancedFork": false,
+            "processes": [
+              65.16042489999995,
+              54.95203140000001,
+              54.71832830000005,
+              54.77402219999999
+            ],
+            "release": 3.720746800000029,
+            "views": 68.21856409999998,
+            "zip": 5.315360300000009,
+            "toZIP": 77.25467120000002,
+            "zipBytes": 11443241,
+            "sha256": "89ed02835996a7e6766b75bbf6ae680091d7de3bcc4234c70f015617a01d0d8a",
+            "files": 10573,
+            "dlls": 640,
+            "packageChecks": 7.241195699999992,
+            "render": 118.33683180000003,
+            "total": 202.83269870000004
+          }
+        ],
+        "workers": [
+          "Worker 2 compiled 2643 views in 66493 ms",
+          "Worker 3 compiled 2642 views in 66610 ms",
+          "Worker 1 compiled 2644 views in 67423 ms",
+          "Worker 0 compiled 2644 views in 67541 ms"
+        ]
+      }
+    ],
+    "mean": {
+      "release": {
+        "baseline": 4.548014099999989,
+        "fork": 4.655719150000053,
+        "speedup": 0.9768660766403698,
+        "secondsSaved": -0.1077050500000638,
+        "percentSaved": -2.368177574472874
+      },
+      "views": {
+        "baseline": 82.12611250000003,
+        "fork": 78.04131140000001,
+        "speedup": 1.052341523056467,
+        "secondsSaved": 4.084801100000021,
+        "percentSaved": 4.973815240554602
+      },
+      "zip": {
+        "baseline": 6.516438149999857,
+        "fork": 6.434756800000002,
+        "speedup": 1.012693774223115,
+        "secondsSaved": 0.08168134999985455,
+        "percentSaved": 1.253466205305065
+      },
+      "toZIP": {
+        "baseline": 93.19056474999988,
+        "fork": 89.13178735000007,
+        "speedup": 1.0455368115088046,
+        "secondsSaved": 4.058777399999812,
+        "percentSaved": 4.355352294396109
+      },
+      "packageChecks": {
+        "baseline": 8.933261250000015,
+        "fork": 8.712260749999857,
+        "speedup": 1.0253666076282395,
+        "secondsSaved": 0.2210005000001587,
+        "percentSaved": 2.4739061560542397
+      },
+      "render": {
+        "baseline": 139.62904300000002,
+        "fork": 140.34719115000001,
+        "speedup": 0.9948830600447682,
+        "secondsSaved": -0.7181481499999904,
+        "percentSaved": -0.5143257696036629
+      },
+      "total": {
+        "baseline": 241.75286899999992,
+        "fork": 238.19123924999997,
+        "speedup": 1.0149528159021068,
+        "secondsSaved": 3.561629749999952,
+        "percentSaved": 1.4732523194998626
+      }
+    }
+  }
+}

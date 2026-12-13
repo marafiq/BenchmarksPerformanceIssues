@@ -41,6 +41,11 @@ internal static class Program
             if (zip) File.Move(stage,dest); else Directory.Move(stage,dest);
             return 0;
         }
+        catch (StockRequired ex)
+        {
+            Console.Error.WriteLine("STOCK_REQUIRED "+ex.Message);
+            return 42;
+        }
         catch (Exception ex)
         {
             Console.Error.WriteLine(ex is AggregateException a ? a.Flatten().InnerExceptions[0].ToString() : ex.ToString());
@@ -73,6 +78,12 @@ internal static class Program
         if (binaries.Length==0 || binaries.Any(p=>!File.Exists(p) ||
             (File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0 || !p.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Expected application assemblies only");
+        foreach (var name in binaries.Concat(framework.Select(r=>r.FilePath!)))
+        {
+            using var file=File.OpenRead(name);
+            using var reader=new PEReader(file,PEStreamOptions.PrefetchMetadata);
+            CheckLocationAttributes(reader.GetMetadataReader(),Path.GetFileName(name));
+        }
         double combined=0,emitted=0,packed=0;
         int bytes=0;
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -130,6 +141,7 @@ internal static class Program
                 using (var pe = new PEReader(image,PEStreamOptions.LeaveOpen))
                 {
                     var md = pe.GetMetadataReader();
+                    CheckLocationAttributes(md,AssemblyName);
                     ValidatePageMethods(md,inputs);
                     var dependencies = md.AssemblyReferences.Select(x=>md.GetString(md.GetAssemblyReference(x).Name)).ToArray();
                     if (!dependencies.Contains("mscorlib") || dependencies.Any(x=>x is "System.Private.CoreLib" or "BatchCompiler" or "Mono.Cecil"))
@@ -146,6 +158,29 @@ internal static class Program
         }
         Console.WriteLine($"SOURCE_MERGE views={inputs.Length} groups={inputs.Length} units={trees.Length} emits=1 bytes={bytes} workers={jobs.MaxDegreeOfParallelism} independent={inputs.Length}");
         Console.WriteLine($"SECONDS scan={scan:F3} razor={generated-scan:F3} combine={prepared-generated:F3} wait={ready-prepared:F3} bindSetup={combined-ready:F3} roslyn={emitted-combined:F3} contentConcurrent={packed-ready:F3} publish={sw.Elapsed.TotalSeconds-emitted:F3} total={sw.Elapsed.TotalSeconds:F3}");
+    }
+
+    private sealed class StockRequired(string reason) : Exception(reason);
+
+    private static void CheckLocationAttributes(MetadataReader md,string source)
+    {
+        foreach (var h in md.CustomAttributes)
+        {
+            var attribute=md.GetCustomAttribute(h);
+            if (attribute.Parent.Kind!=HandleKind.Parameter) continue;
+            EntityHandle parent=attribute.Constructor.Kind switch
+            {
+                HandleKind.MemberReference => md.GetMemberReference((MemberReferenceHandle)attribute.Constructor).Parent,
+                HandleKind.MethodDefinition => md.GetMethodDefinition((MethodDefinitionHandle)attribute.Constructor).GetDeclaringType(),
+                _ => default
+            };
+            StringHandle name;
+            if (parent.Kind==HandleKind.TypeReference) name=md.GetTypeReference((TypeReferenceHandle)parent).Name;
+            else if (parent.Kind==HandleKind.TypeDefinition) name=md.GetTypeDefinition((TypeDefinitionHandle)parent).Name;
+            else continue;
+            if (md.StringComparer.Equals(name,"CallerFilePathAttribute") || md.StringComparer.Equals(name,"CallerLineNumberAttribute"))
+                throw new StockRequired(source+" declares "+md.GetString(name));
+        }
     }
 
     private static void ValidatePageMethods(MetadataReader md,SourcePage[] pages)

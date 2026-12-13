@@ -22,7 +22,11 @@ The benchmark starts the zipReady clock before staging and application compilati
 
 ## Correctness requirements
 
-The workflow first creates 40 views containing identical calls to helpers annotated with CallerMemberName, CallerFilePath and CallerLineNumber. It checks compiled instructions for every page and directly compares two rendered HTTP responses from the installed x64 compiler and the candidate. A separate check requires CSS, JavaScript and binary content to survive byte for byte. The preflight fails on any mismatch.
+The first regression uses 40 identical views that call a helper annotated with CallerMemberName. It checks the compiled calls in all 40 views, then directly compares two complete System.Web responses from the installed x64 compiler and the candidate. CSS, JavaScript and binary content must survive byte for byte.
+
+The second regression also uses CallerFilePath and CallerLineNumber. The installed Release compiler supplied a generated C# filename and line number in the [original failing comparison](https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49083890537/job/150984794867). Independent CodeDOM compilation supplied Razor locations. The compiler now scans parameter attributes in its input references and emitted assembly. Any declaration of either location attribute routes the entire Windows driver build to x64 aspnet_compiler and the SDK merger. This includes unused declarations. The standalone compiler returns 42 and publishes nothing in that case.
+
+For the fallback test, the harness copies the unmerged output from the same original compilation, then compares it with the merged deployment. This retains the exact temporary filename supplied by the compiler, which can differ across independent compilations. The test requires two identical responses with generated App_Web filenames and positive line numbers. There is no substitution of the returned values. The full timed fixture requires the independent compiler path and fails if the fallback was used.
 
 The full test compares application inputs, view keys, CLR names, dependencies, static files and all response hashes. Both hosts must resolve every precompiled type and render every route. Status, content type and HTML must match the recorded full-scale SHA-256. Each build must detect missing mappings, invalid members and unsupported nested view configuration. A successful run only establishes these properties for the tested inputs.
 

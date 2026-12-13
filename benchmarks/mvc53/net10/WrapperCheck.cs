@@ -60,15 +60,12 @@ internal static class WrapperCheck
             var calls=method.Body.Instructions.Where(i=>i.OpCode==OpCodes.Call &&
                 i.Operand is MethodReference m && m.DeclaringType.FullName=="Evidence.Helper")
                 .ToDictionary(i=>((MethodReference)i.Operand).Name,i=>i.Previous);
-            string name=Path.GetFileName((string)map.Attribute("virtualPath")!);
-            if (calls.Count!=3 || calls["Who"].OpCode!=OpCodes.Ldstr || (string)calls["Who"].Operand!="Execute" ||
-                calls["File"].OpCode!=OpCodes.Ldstr || Path.GetFileName((string)calls["File"].Operand)!=name ||
-                calls["Line"].OpCode!=OpCodes.Ldc_I4_4)
+            if (calls.Count!=1 || calls["Who"].OpCode!=OpCodes.Ldstr || (string)calls["Who"].Operand!="Execute")
                 throw new InvalidDataException("Caller mismatch in "+type.FullName);
             count++;
         }
         if (count!=40) throw new InvalidDataException("Missing caller test pages");
-        Console.WriteLine("Checked 40 declared Execute methods, caller names, source files, line numbers and MVC base types");
+        Console.WriteLine("Checked 40 declared Execute methods, caller names and MVC base types");
         return 0;
     }
 

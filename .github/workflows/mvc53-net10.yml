@@ -1,4 +1,4 @@
-name: MVC 5.3 clean builds with independent Razor pages
+name: MVC 5.3 clean builds with independent pages and compiler fallback
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
-      - name: Build tools and compare duplicate views against the installed x64 compiler
+      - name: Compare duplicate views and location fallback against installed x64 ASP.NET
         run: python -I benchmark.py --step
       - name: .NET 10 clean rebuild with independent Execute methods and full verification
         id: net10

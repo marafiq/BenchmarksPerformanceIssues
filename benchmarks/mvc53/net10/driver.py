@@ -2,6 +2,10 @@
 from pathlib import Path
 import json
 import os
+import hashlib
+import runpy
+import shutil
+import tempfile
 import re
 import subprocess
 import time
@@ -23,7 +27,46 @@ def setup(tools,libs):
                     '-p:UseSharedCompilation=false','-p:RazorLibs='+str(libs),'-o',str(tools/'net10')],cwd=here,check=True)
     tool_files(tools)
 
-def invoke(tools,app,path,negative=None):
+def original_build(tools,app,path,bin_dir=None,reference_copy=None):
+    if os.name!='nt' or path.suffix.lower()!='.zip' or path.exists():
+        raise RuntimeError('A fresh ZIP destination and Windows .NET Framework are required for the original build')
+    exe=Path(os.environ['SystemRoot'])/'Microsoft.NET/Framework64/v4.0.30319/aspnet_compiler.exe'
+    merge=runpy.run_path(str(Path(__file__).resolve().parents[1]/'scoped/merge_tools.py'))
+    with tempfile.TemporaryDirectory(dir=path.parent,prefix='stock-') as tmp:
+        temp=Path(tmp)
+        if bin_dir is not None:
+            shutil.copytree(app,temp/'web')
+            app=temp/'web'
+            shutil.copytree(bin_dir,app/'bin')
+        expected={p.relative_to(app).as_posix():hashlib.sha256(p.read_bytes()).digest()
+                  for p in app.rglob('*') if p.is_file() and p.suffix.lower() not in ('.asax','.cshtml')}
+        output=temp/'compiled'
+        subprocess.run([str(exe),'-nologo','-c','-v','/','-p',str(app),str(output)],check=True,timeout=900)
+        if reference_copy is not None:
+            shutil.copytree(output,reference_copy)
+        result=merge['run'](tools,output)
+        count=sum(1 for _ in app.rglob('*.cshtml'))
+        if count!=result['viewMappings']:
+            raise ValueError('Original compiler mapping count differs')
+        image=output/'bin/BenchmarkViews.dll'
+        if not image.is_file():
+            raise ValueError('Missing merged reference assembly')
+        for name,digest in expected.items():
+            if hashlib.sha256((output/name).read_bytes()).digest()!=digest:
+                raise ValueError('Changed original artifact '+name)
+        stats=dict(views=count,groups=result['viewAssemblies'],independent=0,imageBytes=image.stat().st_size,
+                   original=True)
+        staged=temp/'stock.zip'
+        with zipfile.ZipFile(staged,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+            for f in sorted(output.rglob('*')):
+                if f.is_file():
+                    z.write(f,f.relative_to(output).as_posix())
+        check_archive(staged,app,temp,count,stats)
+        staged.rename(path)
+        print('STOCK_FALLBACK x64 aspnet_compiler and SDK merge',count,'views',flush=True)
+        return stats
+
+def invoke(tools,app,path,negative=None,reference_copy=None):
     compiler,refs=tool_files(tools)
     r=subprocess.run(['dotnet',str(compiler),str(app),str(path),str(refs)],
                      capture_output=True,text=True,errors='replace',timeout=600)
@@ -33,6 +76,8 @@ def invoke(tools,app,path,negative=None):
         assert r.returncode and negative in text and not path.exists(),text[:1200]
         print('REJECTED C',negative,flush=True)
         return
+    if r.returncode==42 and 'STOCK_REQUIRED ' in text:
+        return original_build(tools,app,path,reference_copy=reference_copy)
     r.check_returncode()
     return parse_result(text,path)
 
@@ -62,6 +107,9 @@ def pipeline(tools,source,work,path,rebuild):
             process.communicate()
             raise
         print(text[:2200],flush=True)
+        if process.returncode==42 and 'STOCK_REQUIRED ' in text:
+            stats=original_build(tools,source,path,binary)
+            return stats,compiled,time.perf_counter()
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode,process.args,output=text)
         stats=parse_result(text,path)
@@ -91,7 +139,7 @@ def check_archive(path,app,work,count,stats,bin_dir=None):
                 continue
             filespec=XML.fromstring(z.read(name)).attrib
             key=filespec['virtualPath'].lower()
-            assert filespec['assembly']=='BenchmarkViews'
+            assert filespec['assembly'].split(',')[0]=='BenchmarkViews'
             assert name.startswith('bin/')
             filenames.append(name[4:].lower())
             if key=='/global.asax':

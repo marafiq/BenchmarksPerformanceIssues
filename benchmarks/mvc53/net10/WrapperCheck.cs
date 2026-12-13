@@ -43,6 +43,35 @@ internal static class WrapperCheck
         }
     }
 
+    internal static int Callers(string path)
+    {
+        using var archive=ZipFile.OpenRead(path);
+        using var image=Read(archive);
+        int count=0;
+        foreach (var entry in archive.Entries.Where(x=>x.FullName.EndsWith(".compiled",StringComparison.OrdinalIgnoreCase)))
+        {
+            using var content=entry.Open();
+            var map=System.Xml.Linq.XElement.Load(content);
+            if ((string?)map.Attribute("resultType")!="2") continue;
+            var type=image.MainModule.GetType((string)map.Attribute("type")!);
+            var method=type.Methods.Single(m=>m.Name=="Execute" && m.IsPublic && m.IsVirtual && !m.HasParameters);
+            if (type.BaseType.FullName!="System.Web.Mvc.WebViewPage`1<System.String>")
+                throw new InvalidDataException("Unexpected MVC base "+type.BaseType.FullName);
+            var calls=method.Body.Instructions.Where(i=>i.OpCode==OpCodes.Call &&
+                i.Operand is MethodReference m && m.DeclaringType.FullName=="Evidence.Helper")
+                .ToDictionary(i=>((MethodReference)i.Operand).Name,i=>i.Previous);
+            string name=Path.GetFileName((string)map.Attribute("virtualPath")!);
+            if (calls.Count!=3 || calls["Who"].OpCode!=OpCodes.Ldstr || (string)calls["Who"].Operand!="Execute" ||
+                calls["File"].OpCode!=OpCodes.Ldstr || Path.GetFileName((string)calls["File"].Operand)!=name ||
+                calls["Line"].OpCode!=OpCodes.Ldc_I4_4)
+                throw new InvalidDataException("Caller mismatch in "+type.FullName);
+            count++;
+        }
+        if (count!=40) throw new InvalidDataException("Missing caller test pages");
+        Console.WriteLine("Checked 40 declared Execute methods, caller names, source files, line numbers and MVC base types");
+        return 0;
+    }
+
     internal static int Compare(string original,string candidate)
     {
         using var a=ZipFile.OpenRead(original);

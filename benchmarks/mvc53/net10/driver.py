@@ -39,7 +39,11 @@ def invoke(tools,app,path,negative=None):
 def parse_result(text,path):
     parsed=re.search(r'SOURCE_MERGE views=(\d+) groups=(\d+) units=(\d+) emits=1 bytes=(\d+)',text)
     assert parsed and path.exists()
-    return dict(zip(['views','groups','units','imageBytes'],map(int,parsed.groups())))
+    stats=dict(zip(['views','groups','units','imageBytes'],map(int,parsed.groups())))
+    count=re.search(r'independent=(\d+)',text)
+    assert count and int(count[1])==stats['views']==stats['groups']==stats['units']-1
+    stats['independent']=int(count[1])
+    return stats
 
 def pipeline(tools,source,work,path,rebuild):
     compiler,refs=tool_files(tools)
@@ -61,9 +65,6 @@ def pipeline(tools,source,work,path,rebuild):
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode,process.args,output=text)
         stats=parse_result(text,path)
-        forwarders=re.search(r'forwarders=(\d+)',text)
-        assert forwarders and int(forwarders[1])>0
-        stats['forwarders']=int(forwarders[1])
         return stats,compiled,emitted
 
 def check_archive(path,app,work,count,stats,bin_dir=None):

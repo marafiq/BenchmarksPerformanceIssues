@@ -1,5 +1,9 @@
 # Windows clean-build results
 
+The timing records below describe retired prototypes. The shared body optimization changed CallerMemberName when a second identical page was added. It also generated different base classes and the packager refused Content/site.css. The previous numbers cannot be applied to independent page compilation.
+
+## Historical run with shared page bodies
+
 **The deployment ZIP was ready in 3.242 seconds, down from 73.123 seconds on the same runner.** The speedup was **22.55×**. The 100× goal required 0.731 seconds. The candidate reached the end of the application rebuild and dependency checks at 2.037 seconds. Completing the generated assembly and closing the ZIP took another 1.205 seconds. Removing that entire remaining interval would still miss the target.
 
 [Windows run and logs](https://github.com/marafiq/BenchmarksPerformanceIssues/actions/runs/49080780062/job/150975089069) · [Measured source](https://github.com/marafiq/BenchmarksPerformanceIssues/tree/15ec978a1f352462d053bbc6bcaaf59805a5d258/benchmarks/mvc53/net10) · [Timing records](results-pipeline.json)

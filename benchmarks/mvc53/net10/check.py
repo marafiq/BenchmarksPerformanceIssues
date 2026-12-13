@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as t:
     two.write_text(body.replace('TITLE','Green'),encoding='utf8')
     three.write_text(body.replace('TITLE','Blue').replace('+ 6','* 9'),encoding='utf8')
     path,log=compile_site('distinct')
-    assert 'views=3 groups=2 ' in log,log
+    assert 'views=3 groups=3 ' in log,log
     with zipfile.ZipFile(path) as archive:
         image=archive.read('bin/BenchmarkViews.dll')
         assert all(s.encode('utf-16-le') in image for s in ('Red','Green','Blue'))
@@ -61,6 +61,19 @@ with tempfile.TemporaryDirectory() as t:
     compile_site('inherits','both @model and @inherits')
     two.write_text('@model Bench.Row\n@if (true) { <p>broken</p>')
     compile_site('malformed','Two.cshtml')
+    two.write_text(body)
+    for path in ['App_Data/confidential.css','App_Code/source.cs','secrets.config','backup.cshtml.bak','bin/invalid.js']:
+        (site/path).parent.mkdir(exist_ok=True)
+        (site/path).write_text('must never be published')
+        compile_site(path.replace('/','_'),'Unsupported file or configuration boundary')
+        (site/path).unlink()
+        if path.startswith('App_'):
+            (site/path).parent.rmdir()
+    config=site/'Web.config'
+    initial=config.read_bytes()
+    config.write_bytes(initial.replace(b'debug="false"',b'debug="true"'))
+    compile_site('debug','Expected the .NET 4.8')
+    config.write_bytes(initial)
     (pages/'Nested').mkdir()
     (pages/'Nested/Web.config').write_text('<configuration/>')
     compile_site('nested','Unsupported file or configuration boundary')

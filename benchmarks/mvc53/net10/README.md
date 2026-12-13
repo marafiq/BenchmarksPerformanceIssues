@@ -1,52 +1,52 @@
-# .NET 10 build tool for MVC 5.3 views
+# Independent MVC 5.3 page compilation
 
-This experiment builds a non-updatable .NET Framework 4.8 site from the synthetic application in the adjacent scoped benchmark. The compiler runs on .NET 10. The deployed site uses the existing System.Web, MVC 5.3 and Web Pages 3.3 runtime.
+This benchmark builds a non-updatable .NET Framework 4.8 application with System.Web, MVC 5.3 and Web Pages 3.3. The compiler runs on .NET 10. The supported inputs are the synthetic application's conventions below. This is experimental software.
 
-[Windows measurements and correctness results](RESULTS.md)
+**The former 3.242-second implementation failed a caller identity test and rejected ordinary CSS. Its timing does not apply to this implementation.** [Measurements and scope](RESULTS.md)
 
-## Reproduce on Windows
+## Compiler behavior
 
-Use Windows x64 with VS 2022 MSBuild, the Framework 4.8 targeting pack and SDK, the C++ build tools for the control merger, Python 3.12, .NET 10 SDK and access to NuGet. From benchmarks/mvc53/scoped run
+The compiler reads each view with System.Web.Razor 3.3, uses the MVC model directive parser and emits the complete CodeDOM for that page, including Razor's source mappings. It passes the full physical input filename to Razor. Each CLR type declares its own Execute method. There is no shared rendering base class, replacement of strings from another page, or IL generation from a representative page. The build rejects missing page types or missing declared public virtual Execute methods before publishing.
+
+The driver starts Razor processing alongside a clean Release MSBuild rebuild. It rejects a source bin directory in split-input mode and waits for the new application assemblies. One Roslyn compilation emits the view types and inherited Global.asax in BenchmarkViews.dll. One ZIP writer compresses the mappings, marker pages, static assets and input binaries during compilation. The compiler adds the final assembly and closes the temporary package before renaming it. No previous application or view output is reused.
+
+## Run the paired Windows benchmark
+
+Use a Windows x64 computer with Visual Studio 2022 MSBuild, the Framework 4.8 targeting pack and SDK, x64 C++ build tools for the SDK merge control, Python 3.12, a .NET 10 SDK and access to NuGet. From benchmarks/mvc53/scoped run
 
     py -3.12 benchmark.py --net10
 
-Add --quick to exercise 80 routes. The full benchmark has 52 areas, 5,200 registered routes and 10,573 views. The printed temporary path contains both ZIPs, reports and extracted sites. Tool setup downloads the pinned MVC, Web Pages, Razor and infrastructure packages used by the benchmark. The standalone compiler takes a staged site, a new output ZIP or directory and the .NET Framework 4.8 reference directory. For example, from this folder with the benchmark's application and dependencies staged
+The default application has 52 areas, 5,200 registered routes and 10,573 Razor files. Add --quick to exercise 80 routes. A is the previous four-worker compiler using shared writes and the SDK IL merger. C is the independent-page compiler. Both build one generated assembly. The installed x64 aspnet_compiler is also used directly in a separate regression test.
+
+The benchmark starts the zipReady clock before staging and application compilation. It stops when the deployment ZIP closes and the candidate process exits. The control reads and checks mapping metadata before the merge adapter runs. All of this work counts toward its build. The historical toZIP measurement adds any archive checks and SHA-256. The verified total also includes extraction, inspection and execution under System.Web. Concurrent intervals overlap and cannot be added. Tool installation, fixture generation, preflight, comparison of outputs and deliberate faults run outside the build timers.
+
+## Correctness requirements
+
+The workflow first creates 40 views containing identical calls to helpers annotated with CallerMemberName, CallerFilePath and CallerLineNumber. It checks compiled instructions for every page and directly compares two rendered HTTP responses from the installed x64 compiler and the candidate. A separate check requires CSS, JavaScript and binary content to survive byte for byte. The preflight fails on any mismatch.
+
+The full test compares application inputs, view keys, CLR names, dependencies, static files and all response hashes. Both hosts must resolve every precompiled type and render every route. Status, content type and HTML must match the recorded full-scale SHA-256. Each build must detect missing mappings, invalid members and unsupported nested view configuration. A successful run only establishes these properties for the tested inputs.
+
+## Run local compiler tests
+
+With a previously built fixture including bin, use the following commands from this directory. The reference directory is the .NET Framework 4.8 targeting pack. The two Python tests also work with the same targeting assemblies on Linux.
 
     dotnet build BatchCompiler.csproj -c Release -p:RazorLibs=C:\fixtures\libs
-    dotnet bin\Release\net10.0\BatchCompiler.dll C:\fixtures\web C:\fixtures\release.zip "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
+    set COMPILER=bin\Release\net10.0\BatchCompiler.dll
+    set REFS=C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8
+    py -3.12 check.py %COMPILER% "%REFS%" C:\fixtures\web
+    py -3.12 parity.py %COMPILER% "%REFS%" C:\fixtures\web
+    dotnet %COMPILER% C:\fixtures\web C:\fixtures\release.zip "%REFS%"
 
-To run the additional rejection tests, use the previously rebuilt synthetic application web directory including its bin folder. These tests also work with the .NET 10 SDK and extracted .NET Framework 4.8 targeting pack on Linux.
+The output path must be new and outside the source directory. A directory path produces a loose site. The --check-callers and --compare commands are test helpers. Mono.Cecil reads test assemblies only. It performs no rewriting and is absent from the deployment archive.
 
-    py -3.12 check.py bin\Release\net10.0\BatchCompiler.dll "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8" C:\fixtures\web
+## Scope
 
-## Comparison
+The compiler expects C# 5, UTF-8 input, a Release .NET 4.8 root configuration, the standard MVC Razor host and WebViewPage configuration in each Views directory, an inherited C# Global.asax and DLLs in bin. Recognized static assets include CSS, JavaScript, common image types and fonts. Unrecognized files, App_* directories, links, additional nested configuration files, certain compiler overrides and class or cache key collisions cause an error before publication.
 
-A is the previous shared-write compiler, with four workers and the SDK IL merger. C reads every input and uses Microsoft's System.Web.Razor 3.3 library with the MVC model directive port. It combines C# before emitting one BenchmarkViews.dll for all pages and the inherited Global.asax. C has no intermediate view DLLs. It streams each mapping, marker, static file and assembly into the deployment ZIP. Both runs start with fresh output directories, the same input hashes, an MSBuild Release rebuild, no shared compiler and no outputs carried over from another build.
-
-The control copies the web tree into its staging directory for System.Web. The candidate reads every Razor source and configuration directly from the same immutable inputs. The driver starts preparation of Razor and framework references alongside the same MSBuild command. The compiler waits for the fresh application binaries before binding and emitting. A failed rebuild stops the compiler. The driver rejects any existing bin in split-input mode. While Roslyn and the forwarder writer run, one ZIP writer compresses the configuration, mappings, page markers and input DLLs. The compiler checks all page types, appends the generated assembly and closes the archive before renaming it to its final name. A standalone invocation still supports a staged tree with bin.
-
-C first looks for equal-length files with identical imports and identical punctuation, spacing, line breaks and letter or digit positions. For groups of three or more, it parses a representative, restricts variations to plain string or markup text and reparses a marked version. Each varying character must map exactly once into a generated string literal. Any change to the generated code structure or ambiguous mapping sends the group through individual parsing. Each file still supplies its own values and page class. Nothing is reused from a previous build. A group may contain one representative and many other inputs. The coverage count includes the representative.
-
-Use MVC53_PARSE_EACH=1 to force independent Razor parsing of every view. The differential test below runs both modes, compares uncompressed entries including the DLL, and tests changes to identifiers, expressions, escaped strings, markup and syntax. Add --full to compare the entire supplied fixture.
-
-    py -3.12 parity.py bin\Release\net10.0\BatchCompiler.dll "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8" C:\fixtures\web --full
-
-C compares generated C# bodies, base types and namespace imports within the current build. The optimizer extracts different string values only at selected method calls and ViewBag assignments. It uses the Roslyn syntax tree of the representative body to check these positions. The extracted strings stay in the individual page class and MVC still executes the common body with the current model. Other code differences create distinct groups. Every generated page has its own CLR name. This test deliberately has many structurally similar views. The speedup depends on the application's actual mix of views.
-
-For eligible groups of at least 32 page classes, Roslyn compiles the shared body and one concrete page. The compiler checks the representative constructor and Execute method, including every opcode, call target, parameter type and literal. It uses Mono.Cecil 0.11.6 in the build process to emit equivalent methods with each remaining page's own strings. Cecil is absent from the deployment package. Set MVC53_ROSLYN_WRAPPERS=1 for the all-Roslyn path. The differential test compares both modes using --compare. It checks the file inventory, non-generated bytes, assembly references, type and method signatures, base types, decoded instructions and branch targets. Assembly metadata order and module IDs may differ.
-
-If emission fails, the diagnostic path regenerates the affected pages with Razor line directives. It reports a source location only when the same diagnostic can be reproduced. Unmatched errors are labeled as generated C#.
-
-The primary timer zipReady starts before either path stages or compiles any inputs. It ends with the completed deployment ZIP. For the control this includes reading and checking the mappings used by the SDK merge adapter. For the candidate it includes the worker process exit. The toZIP measure keeps the historical endpoint after additional archive checks and ZIP hashing. The verified total also includes extraction, deployed static and dependency checks, type resolution, HTTP requests and response hashing. The release interval ends when the application rebuild and dependency checks finish. Candidate Razor processing may overlap it. The remaining time through zipReady excludes the overlap. The contentConcurrent diagnostic overlaps assembly generation and should not be added to the phase times. Both outputs must pass the same System.Web host. The test also compares every mapping filename, virtual path, CLR type, static file and response, and requires the original full-scale SHA-256. Setup, a separate two-page check, comparison across both outputs and deliberate fault injection are outside both timers. A successful workflow means the correctness checks passed. The summary records whether each speed target was met separately.
-
-## Scope and limitations
-
-This is benchmark code. It assumes the fixture's root hosting configuration, standard C# MVC view settings and imports, UTF-8 source, an inherited C# Global.asax and a bin directory containing only application DLLs. It rejects additional configuration boundaries or unsupported files. It does not implement every Web.config option, custom providers, signing, App_Code, resource compilation, arbitrary application initialization or deployment. Precompiled mappings contain the fields needed for lookup in non-updatable mode. They omit source dependency data.
-
-The forwarder path assumes views do not reference the generated CLR names of other views. Sharing introduces generated base classes and can affect base-type reflection, method ownership, stack traces, compiler diagnostics and code that depends on the caller. The synthetic application's checks cannot prove equivalence on unrelated sites. No production application data or production deployment is involved.
+The port cannot guarantee equivalence for custom hosts, Web.config inheritance or transforms, additional namespace registrations, localization, App_Code, resource compilation, signing or arbitrary package content. The precompiled mappings omit source dependency data. Application startup and the HTTP checks cover only the synthetic sites. The production compiler should remain in use for other sites until the required behavior has independent coverage.
 
 ## Microsoft source
 
-The model parser adapts [ASP.NET MVC's C# parser](https://github.com/aspnet/AspNetWebStack/blob/1231b77d79956152831b75ad7f094f844251b97f/src/System.Web.Mvc/Razor/MvcCSharpRazorCodeParser.cs) for use without loading System.Web on .NET 10. The generator uses [WebPageRazorHost](https://github.com/aspnet/AspNetWebStack/blob/1231b77d79956152831b75ad7f094f844251b97f/src/System.Web.WebPages.Razor/WebPageRazorHost.cs) as its reference for generated names and method bindings. See LICENSE.txt and Apache-2.0.txt.
+The model parser adapts [ASP.NET MVC's C# parser](https://github.com/aspnet/AspNetWebStack/blob/1231b77d79956152831b75ad7f094f844251b97f/src/System.Web.Mvc/Razor/MvcCSharpRazorCodeParser.cs) for use without loading System.Web on .NET 10. The host and ApplicationInstance property follow [WebPageRazorHost](https://github.com/aspnet/AspNetWebStack/blob/1231b77d79956152831b75ad7f094f844251b97f/src/System.Web.WebPages.Razor/WebPageRazorHost.cs). See LICENSE.txt and Apache-2.0.txt.
 
 The deployment keys implement [BuildManager](https://github.com/microsoft/referencesource/blob/d45f35aac2d3fb16f9f3774667500eb6ab24eaca/System.Web/Compilation/BuildManager.cs) and [StringUtil](https://github.com/microsoft/referencesource/blob/d45f35aac2d3fb16f9f3774667500eb6ab24eaca/System.Web/Util/StringUtil.cs) from .NET Reference Source. See LICENSE-ReferenceSource.txt.

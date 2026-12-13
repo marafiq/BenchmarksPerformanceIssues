@@ -21,6 +21,7 @@ internal static class Program
     static int Main(string[] args)
     {
         if (args.Length==3 && args[0]=="--compare") return WrapperCheck.Compare(args[1],args[2]);
+        if (args.Length==2 && args[0]=="--check-callers") return WrapperCheck.Callers(args[1]);
         if (args.Length is <3 or >5 || args.Length==5 && args[4]!="--wait")
         {
             Console.Error.WriteLine("BatchCompiler <source> <new-output> <net48-reference-dir> [<separate-bin> [--wait]]");
@@ -54,19 +55,13 @@ internal static class Program
         var (inputs,staticFiles,app) = ReadSite(site);
         var jobs = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(12,Environment.ProcessorCount) };
         double scan = sw.Elapsed.TotalSeconds;
-        var pages = LiteralFamilies.Generate(site,inputs,jobs);
-        double generated = sw.Elapsed.TotalSeconds;
-        var groups = pages.GroupBy(page=>page.Shape).Select(g=>g.ToArray()).ToArray();
-        List<Forwarders> plans=[];
-        var sources = groups.SelectMany((g,i)=>Views.EmitGroup(g,i,plans)).ToList();
-        if (app != null)
-            sources.Add(new("/Global.asax","namespace ASP { public class global_asax : global::" + app + " {} }"));
-        else
-            sources.Add(new("ApplicationType","namespace ASP { public class global_asax : global::System.Web.HttpApplication {} }"));
+        var trees=new SyntaxTree[inputs.Length+1];
+        Parallel.For(0,inputs.Length,jobs,i=>trees[i]=Views.Generate(site,inputs[i],app!=null));
+        double generated=sw.Elapsed.TotalSeconds;
+        trees[^1]=CSharpSyntaxTree.ParseText("namespace ASP { public class global_asax : global::"+
+            (app ?? "System.Web.HttpApplication")+" {} }",Options,"/Global.asax",Encoding.UTF8);
         Directory.CreateDirectory(Path.GetDirectoryName(stage)!);
-        using var compiled = new MemoryStream();
-        var trees = new SyntaxTree[sources.Count];
-        Parallel.For(0,sources.Count,jobs,i=>trees[i] = CSharpSyntaxTree.ParseText(sources[i].Code,Options,sources[i].Path,Encoding.UTF8));
+        using var image=new MemoryStream();
         string[] required = ["mscorlib","System","System.Web","System.Core","System.Configuration","System.Data",
             "System.Xml","System.Xml.Linq","Microsoft.CSharp","System.ComponentModel.DataAnnotations",
             "System.Web.Extensions","System.Drawing","System.Web.ApplicationServices","System.Runtime.Serialization"];
@@ -75,9 +70,10 @@ internal static class Program
         if (wait && Console.ReadLine()!="READY") throw new IOException("Application build did not complete");
         double ready = sw.Elapsed.TotalSeconds;
         var binaries=Directory.GetFileSystemEntries(bin).Order(StringComparer.Ordinal).ToArray();
-        if (binaries.Length==0 || binaries.Any(p=>!File.Exists(p) || !p.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)))
+        if (binaries.Length==0 || binaries.Any(p=>!File.Exists(p) ||
+            (File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0 || !p.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Expected application assemblies only");
-        double combined=0,emitted=0,expanded=0,packed=0;
+        double combined=0,emitted=0,packed=0;
         int bytes=0;
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var package = zip ? ZipFile.Open(stage,ZipArchiveMode.Create) : null)
@@ -125,21 +121,16 @@ internal static class Program
                         deterministic:true,concurrentBuild:true,assemblyIdentityComparer:DesktopAssemblyIdentityComparer.Default));
                 combined = sw.Elapsed.TotalSeconds;
                 {
-                    var result = compilation.Emit(compiled);
+                    var result = compilation.Emit(image);
                     if (!result.Success)
-                        throw new InvalidDataException(Views.Errors(site,inputs,compilation,trees[^1],result.Diagnostics));
+                        throw new InvalidDataException(Views.Errors(result.Diagnostics));
                 }
                 emitted = sw.Elapsed.TotalSeconds;
-                using var image=Forwarders.Expand(compiled,plans,refs,bin);
-                expanded=sw.Elapsed.TotalSeconds;
                 image.Position = 0;
                 using (var pe = new PEReader(image,PEStreamOptions.LeaveOpen))
                 {
                     var md = pe.GetMetadataReader();
-                    var actual = md.TypeDefinitions.Select(h=>md.GetTypeDefinition(h)).Where(t=>md.GetString(t.Namespace)=="ASP")
-                        .Select(t=>md.GetString(t.Name)).ToHashSet(StringComparer.Ordinal);
-                    if (!actual.Contains("global_asax") || inputs.Any(p=>!actual.Contains(p.Name)))
-                        throw new InvalidDataException("Missing emitted ASP class");
+                    ValidatePageMethods(md,inputs);
                     var dependencies = md.AssemblyReferences.Select(x=>md.GetString(md.GetAssemblyReference(x).Name)).ToArray();
                     if (!dependencies.Contains("mscorlib") || dependencies.Any(x=>x is "System.Private.CoreLib" or "BatchCompiler" or "Mono.Cecil"))
                         throw new InvalidDataException("Invalid framework dependencies");
@@ -153,9 +144,49 @@ internal static class Program
                 if (!content.IsCompletedSuccessfully) content.GetAwaiter().GetResult();
             }
         }
-        Console.WriteLine($"SOURCE_MERGE views={inputs.Length} groups={groups.Length} units={trees.Length} emits=1 bytes={bytes} workers={jobs.MaxDegreeOfParallelism} forwarders={plans.Sum(p=>p.Pages.Length-1)}");
-        Console.WriteLine($"SECONDS scan={scan:F3} razor={generated-scan:F3} combine={prepared-generated:F3} wait={ready-prepared:F3} bindSetup={combined-ready:F3} roslyn={emitted-combined:F3} forwarders={expanded-emitted:F3} contentConcurrent={packed-ready:F3} publish={sw.Elapsed.TotalSeconds-expanded:F3} total={sw.Elapsed.TotalSeconds:F3}");
+        Console.WriteLine($"SOURCE_MERGE views={inputs.Length} groups={inputs.Length} units={trees.Length} emits=1 bytes={bytes} workers={jobs.MaxDegreeOfParallelism} independent={inputs.Length}");
+        Console.WriteLine($"SECONDS scan={scan:F3} razor={generated-scan:F3} combine={prepared-generated:F3} wait={ready-prepared:F3} bindSetup={combined-ready:F3} roslyn={emitted-combined:F3} contentConcurrent={packed-ready:F3} publish={sw.Elapsed.TotalSeconds-emitted:F3} total={sw.Elapsed.TotalSeconds:F3}");
     }
+
+    private static void ValidatePageMethods(MetadataReader md,SourcePage[] pages)
+    {
+        var types=md.TypeDefinitions.Select(h=>md.GetTypeDefinition(h))
+            .Where(t=>!t.IsNested && md.StringComparer.Equals(t.Namespace,"ASP"))
+            .ToDictionary(t=>md.GetString(t.Name),StringComparer.Ordinal);
+        if (!types.ContainsKey("global_asax")) throw new InvalidDataException("Missing ASP.global_asax");
+        const System.Reflection.MethodAttributes required=System.Reflection.MethodAttributes.Public |
+            System.Reflection.MethodAttributes.Virtual;
+        foreach (var page in pages)
+        {
+            if (!types.TryGetValue(page.Name,out var type) ||
+                !type.GetMethods().Select(m=>md.GetMethodDefinition(m)).Any(m=>
+                    md.StringComparer.Equals(m.Name,"Execute") && (m.Attributes&required)==required &&
+                    m.RelativeVirtualAddress!=0 && m.GetParameters().Count==0))
+                throw new InvalidDataException("Missing declared Execute method for "+page.Path);
+        }
+    }
+
+    private static IEnumerable<string> Files(string folder)
+    {
+        foreach (var item in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+        {
+            if ((item.Attributes&FileAttributes.ReparsePoint)!=0 || item.Name.Contains('\\') ||
+                item.Name.Contains(':') || item.Name.StartsWith('.') || item.Name.EndsWith('.') || item.Name.EndsWith(' '))
+                throw new InvalidDataException("Unsupported file or configuration boundary "+item.FullName);
+            if (item is DirectoryInfo dir)
+            {
+                if (dir.Name.StartsWith("App_",StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Unsupported file or configuration boundary "+item.FullName);
+                foreach (var child in Files(dir.FullName)) yield return child;
+            }
+            else yield return item.FullName;
+        }
+    }
+
+    private static readonly HashSet<string> AssetExtensions=new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".css",".js",".mjs",".png",".jpeg",".jpg",".gif",".webp",".ico",".svg",".woff",".woff2",".ttf",".eot",".avif"
+    };
 
     private static (SourcePage[],List<string>,string?) ReadSite(string site)
     {
@@ -163,15 +194,23 @@ internal static class Program
         List<string> files=[];
         var imports=new Dictionary<string,string[]>(StringComparer.OrdinalIgnoreCase);
         var root=XDocument.Load(Path.Combine(site,"Web.config")).Root!;
-        if (root.Element("system.codedom") != null || root.Elements("location").Any() ||
-            root.Element("system.web")?.Element("compilation")?.Attribute("targetFramework")?.Value != "4.8")
+        var web=root.Element("system.web");
+        var settings=web?.Element("compilation");
+        if (root.Name!="configuration" || root.Element("system.codedom")!=null || root.Elements("location").Any() ||
+            root.Element("system.web.webPages.razor")!=null || web?.Element("pages")!=null ||
+            (string?)settings?.Attribute("targetFramework")!="4.8" || settings!.HasElements ||
+            settings.Attributes().Any(a=>a.Name!="targetFramework" && a.Name!="debug") ||
+            ((bool?)settings.Attribute("debug")??false))
             throw new InvalidDataException("Expected the .NET 4.8 C# fixture configuration.");
         string? app=null;
         var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in Directory.EnumerateFiles(site,"*",SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+        foreach (var file in Files(site).Order(StringComparer.Ordinal))
         {
             string relative=Path.GetRelativePath(site,file).Replace('\\','/');
+            if (relative.StartsWith("bin/",StringComparison.Ordinal) && relative.EndsWith(".dll",StringComparison.OrdinalIgnoreCase)) continue;
+            if (relative.StartsWith("bin/",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unsupported file or configuration boundary "+relative);
             if (relative=="Global.asax")
             {
                 var m=Regex.Match(File.ReadAllText(file),"""^\s*<%@\s+Application\s+Inherits="([a-zA-Z_][a-zA-Z0-9_.]*)"\s+Language="C#"\s*%>\s*$""");
@@ -186,8 +225,12 @@ internal static class Program
                 string folder=string.Join('/',parts.Take(index+1));
                 if (!imports.TryGetValue(folder,out var usings))
                 {
-                    var config=XDocument.Load(Path.Combine(site,folder,"Web.config")).Root!.Element("system.web.webPages.razor");
-                    if ((string?)config?.Element("host")?.Attribute("factoryType") != "System.Web.Mvc.MvcWebRazorHostFactory, System.Web.Mvc" ||
+                    var area=XDocument.Load(Path.Combine(site,folder,"Web.config")).Root!;
+                    var config=area.Element("system.web.webPages.razor");
+                    if (area.Name!="configuration" || area.Element("system.codedom")!=null ||
+                        area.Elements("location").Any() || area.Element("system.web")?.Element("compilation")!=null ||
+                        area.Element("system.web")?.Element("pages")!=null ||
+                        (string?)config?.Element("host")?.Attribute("factoryType") != "System.Web.Mvc.MvcWebRazorHostFactory, System.Web.Mvc" ||
                         (string?)config?.Element("pages")?.Attribute("pageBaseType") != "System.Web.Mvc.WebViewPage")
                         throw new InvalidDataException("Unsupported Razor configuration " + folder);
                     var entries=config!.Element("pages")!.Element("namespaces")!.Elements().Select(e=>
@@ -202,7 +245,9 @@ internal static class Program
             else if (relative=="Web.config" || relative.EndsWith("/Views/Web.config",StringComparison.OrdinalIgnoreCase) ||
                 relative=="Views/Web.config")
                 files.Add(relative);
-            else if (!relative.StartsWith("bin/",StringComparison.Ordinal)) throw new InvalidDataException("Unsupported file or configuration boundary " + relative);
+            else if (AssetExtensions.Contains(Path.GetExtension(relative)))
+                files.Add(relative);
+            else throw new InvalidDataException("Unsupported file or configuration boundary " + relative);
         }
         if (pages.Count==0) throw new InvalidDataException("No Razor views found");
         return (pages.ToArray(),files,app);

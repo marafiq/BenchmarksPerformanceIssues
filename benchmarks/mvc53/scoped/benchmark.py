@@ -581,7 +581,7 @@ def compare():
         assert previous['dlls']==cases*5+1 and candidate['dlls']==1
         assert previous['mergedDlls']==candidate['mergedDlls']==1
         assert previous['mergeTool']['viewMappings']==candidate['sourceMerge']['views']==2*count+cases*13+4
-        assert candidate['sourceMerge']['groups']<count
+        assert candidate['sourceMerge']['independent']==2*count+cases*13+4
         scopes={}
         for key in json.loads((a/'types.json').read_text()):
             scopes.setdefault(key.split('/views/')[0],[]).append(key)
@@ -629,10 +629,13 @@ if len(sys.argv)==1:
     make_probe()
     if sharing:
         smoke_shared()
+    if rewrite:
+        parity=runpy.run_path(str(Path(__file__).resolve().parents[1]/'net10/parity.py'))
+        parity['windows'](root,source,libs,exe,toolsdir,direct)
     put(root/'ready','generated')
     print('Inputs',count,'routes',2*count+cases*13+4,'views','MSBuild',msbuild,flush=True)
     if rewrite:
-        emit(f'## Clean builds of {count} MVC routes\n\nBoth start from identical source with fresh output and a Release MSBuild rebuild of the same .NET Framework 4.8 app. The previous compiler stages the web tree, checks mappings, shares writes and uses the SDK merger. The .NET 10 tool reads the source directly during MSBuild, compiles the generated C# and expands checked forwarders into the same assembly. ZIP ready includes the application build, view compilation, merge and compression. The next column adds any archive checks and hashing. Verification includes extraction, static files, dependencies, all type lookups and every HTTP response. Setup, independent two-page preflight, intentional faults and comparisons between outputs are outside both timers.\n\n|Compiler|Until app built|Remaining to ZIP|ZIP ready|Through ZIP checks|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|')
+        emit(f'## Clean builds of {count} MVC routes\n\nBoth start from identical source with fresh output and a Release MSBuild rebuild of the same .NET Framework 4.8 app. The previous compiler stages the web tree, checks mappings, shares writes and uses the SDK merger. The .NET 10 tool reads the source directly during MSBuild, compiles each view independently and emits all types in one assembly. ZIP ready includes the application build, view compilation, merge and compression. The next column adds any archive checks and hashing. Verification includes extraction, static files, dependencies, all type lookups and every HTTP response. Setup, independent two-page preflight, intentional faults and comparisons between outputs are outside both timers.\n\n|Compiler|Until app built|Remaining to ZIP|ZIP ready|Through ZIP checks|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|')
         sys.exit(0)
     packaging='Both check the input mappings, run aspnet_merge -o BenchmarkViews, compress the complete merged output and hash the ZIP.' if merging else 'Both compress the complete unmerged output and hash the ZIP.'
     methods=('A uses four workers grouping views by configuration. C uses the same grouping and shares repeated Razor writes within each assembly, preparing additional mappings during the SDK merge.' if sharing else 'A uses the previous four-worker compiler with one batch per directory. C schedules complete Views configurations across four workers and groups their Razor inputs.')

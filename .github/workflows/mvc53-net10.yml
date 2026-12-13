@@ -1,4 +1,4 @@
-name: MVC 5.3 clean builds with concurrent .NET 10 compilation
+name: MVC 5.3 clean builds with independent Razor pages
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -29,9 +29,9 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
-      - name: Build both tools and resolve two test pages on System.Web
+      - name: Build tools and compare duplicate views against the installed x64 compiler
         run: python -I benchmark.py --step
-      - name: .NET 10 pipelined rebuild, checked IL generation and full verification
+      - name: .NET 10 clean rebuild with independent Execute methods and full verification
         id: net10
         run: python -I benchmark.py --step 0
       - name: Previous SDK merge and full verification, previous ${{ steps.net10.outputs.timing }}

@@ -1,4 +1,4 @@
-name: Measure one edited Razor page against a fresh MVC precompile
+name: Compare real Razor edits with fresh MVC precompile and all route renders
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -7,9 +7,9 @@ permissions: {}
 jobs:
   benchmark:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 34
     env:
-      SAMPLE_AREAS: '2'
+      SAMPLE_AREAS: '50'
     steps:
       - name: Create and check the MVC fixture and warm up
         shell: python
@@ -177,8 +177,27 @@ jobs:
                       var req = new Request(url,w);
                       System.Web.HttpRuntime.ProcessRequest(req);
                       if (!req.Done.WaitOne(30000)) throw new Exception("Request timeout " + url);
+                      req.Done.Dispose();
                       return w.ToString();
                   }
+              }
+              public int CompareAll(int count, string output) {
+                  int n = 0;
+                  using (var sha = System.Security.Cryptography.SHA256.Create())
+                  using (var file = new StreamWriter(output,false)) {
+                      for (int a=0; a<count; a++) for (int c=0; c<10; c++) for (int p=0;p<10;p++) {
+                          string url = String.Format("Area{0:00}/Section{1:00}/Page{2:00}",a,c,p);
+                          string html = Render(url);
+                          if (!html.Contains("<h1>"+url+"</h1>") || !html.Contains("<html><body>") ||
+                              !html.Contains("<aside>Sample</aside>") ||
+                              !html.Contains(url=="Area01/Section02/Page07" ? "<label>Field C</label>" : "<label>Field 0</label>"))
+                              throw new Exception("Render mismatch " + url);
+                          file.WriteLine(url+" "+Convert.ToBase64String(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(html))));
+                          n++;
+                          if (n%500==0) Console.WriteLine("Rendered " + n);
+                      }
+                  }
+                  return n;
               }
               public int Check(string catalog) {
                   int n = 0;
@@ -201,6 +220,10 @@ jobs:
               static int Main(string[] args) {
                   var host = (ProbeHost)ApplicationHost.CreateApplicationHost(
                       typeof(ProbeHost), "/", Path.GetFullPath(args[0]) + Path.DirectorySeparatorChar);
+                  if (args[1]=="all") {
+                      int count = Int32.Parse(args[2]);
+                      return host.CompareAll(count,args[3])==count*100 ? 0 : 1;
+                  }
                   int n = host.Check(args[1]);
                   Console.WriteLine("System.Web resolved " + n + " types");
                   for (int i = 4; i < args.Length; i++) {
@@ -328,14 +351,18 @@ jobs:
                       assert (root/(tag+str(i)+'.html')).read_bytes()==(before.replace(b'Field 0',b'Field '+marker.encode()) if i==4 else before)
               print('PASS',tag,'layout, partial, edited page, sibling and other areas',flush=True)
 
-          def patched(previous,src,target,tag):
+          def patched(previous,src,target,tag,scan,old):
               shard = root/('in-'+tag)
               temp = root/('out-'+tag)
               shutil.copytree(src/'bin',shard/'bin')
               shutil.copytree(src/target,shard/target)
-              for f in ['Web.config','Global.asax','Areas/Area01/Views/Web.config']:
+              for lib in (base/'bin').glob('App_global.asax*.dll'):
+                  shutil.copyfile(lib,shard/'bin'/lib.name)
+              for f in ['Web.config','Areas/Area01/Views/Web.config']:
                   shutil.copyfile(src/f,shard/f)
               elapsed = native(shard,temp)
+              inputs = scan.result()
+              assert affected(old,inputs) == target, 'Input outside proposed view folder changed. Require clean build.'
               replacement = members(temp,target)
               assert {k:v[2] for k,v in previous.items()}=={k:v[2] for k,v in replacement.items()}
               old = {s for row in previous.values() for s in row[:2]}
@@ -345,7 +372,7 @@ jobs:
                   (base/'bin'/s).unlink()
               for s in new:
                   move_unique(temp/'bin'/s,base/'bin')
-              return elapsed,replacement
+              return elapsed,replacement,inputs
 
           def record(tag,raw,built,checked,total):
               row = dict(case=tag,native=raw,build=built,checked=checked,packaged=total)
@@ -364,11 +391,19 @@ jobs:
               (warm/'Web.config').write_text(config)
               native(warm,root/'warmout')
               ready.write_text(json.dumps(sorted(expected)))
-              summary(f'## Clean and single-view edit, MVC 5.3.0, {100*areas} routes\n\nOnly the fixed synthetic site on a single Windows agent is supported. Unmerged, non-updatable output. Cumulative seconds. Build includes an input content scan and any staging and replacement. Checks include all type lookups and four MVC renders in a fresh process. Final column includes a full uncompressed ZIP and SHA-256. The controller DLL and view fixture are prepared before timing.\n\n|Case|Compiler only|Build|Through checks|Through ZIP|\n|---|---:|---:|---:|---:|')
+              summary(f'## Clean and single-view edit, MVC 5.3.0, {100*areas} routes\n\nOnly the fixed synthetic site on a single Windows agent is supported. For edits this benchmark supplies the affected folder as a hint. While compiling, hash every input and reject changes outside that folder before replacing anything in the disposable local staging tree. The original compiled global application is reused. Unmerged, non-updatable output. Cumulative seconds. Build includes an input content scan and any staging and replacement. Checks include all type lookups and four MVC renders in a fresh process. Final column includes a full uncompressed ZIP and SHA-256. The controller DLL and view fixture are prepared before timing.\n\n|Case|Compiler only|Build|Through checks|Through ZIP|\n|---|---:|---:|---:|---:|')
               sys.exit(0)
 
           expected = set(json.loads(ready.read_text()))
           tag = sys.argv[1]
+          if tag=='all':
+              for kind,path in [('editC',base),('clean',root/'clean')]:
+                  subprocess.run([str(probe),str(path),'all',str(areas),str(root/(kind+'.sha256'))],check=True,timeout=540)
+              a = (root/'editC.sha256').read_bytes()
+              b = (root/'clean.sha256').read_bytes()
+              assert a==b and len(a.splitlines())==100*areas
+              summary(f'\nAll {100*areas} MVC routes matched on the final edit and clean precompile. SHA-256 of the full response digest list {hashlib.sha256(a).hexdigest()}. Performed outside build timings.')
+              sys.exit(0)
           cache = root/'cache.json'
           dest = base
           if tag.startswith('edit'):
@@ -383,14 +418,16 @@ jobs:
               if tag != 'seed':
                   dest = root/tag
           t = clock()
-          inputs = fingerprint()
           if tag.startswith('edit'):
-              state = json.loads(cache.read_text())
-              folder = affected(state['inputs'],inputs)
-              assert folder == directory
-              raw,files = patched(state['members'],site,folder,tag)
+              with ThreadPoolExecutor(max_workers=1) as pool:
+                  scan = pool.submit(fingerprint)
+                  state = json.loads(cache.read_text())
+                  raw,files,inputs = patched(state['members'],site,directory,tag,scan,state['inputs'])
           else:
-              raw = native(site,dest,clean=(tag!='warm'))
+              with ThreadPoolExecutor(max_workers=1) as pool:
+                  scan = pool.submit(fingerprint)
+                  raw = native(site,dest)
+                  inputs = scan.result()
               if tag == 'seed':
                   files = members(dest,directory)
           built = clock()-t
@@ -441,3 +478,7 @@ jobs:
         id: run5
         shell: cmd
         run: python measure.py clean
+      - name: Compare HTML from every route after both builds, previous result ${{ steps.run5.outputs.timing }}
+        id: run6
+        shell: cmd
+        run: python measure.py all

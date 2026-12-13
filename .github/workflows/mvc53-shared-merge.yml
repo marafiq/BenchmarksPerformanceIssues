@@ -23,7 +23,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: benchmarks/mvc53
-      - name: Build tools and generate 5200 routes
+      - name: Build tools, check two standalone Razor pages and generate 5200 routes
         run: python -I benchmark.py --step
       - name: Shared Razor writes, SDK merge and full checks
         id: shared

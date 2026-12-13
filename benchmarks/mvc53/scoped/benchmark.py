@@ -345,6 +345,21 @@ def forkbuild(app,out,label,negative=None):
     r.check_returncode()
     return clock()-t
 
+def smoke_shared():
+    site=root/'check-provider'
+    out=root/'check-provider-output'
+    shutil.copytree(libs,site/'bin')
+    shutil.copyfile(source/'Web.config',site/'Web.config')
+    put(site/'Views/Web.config',viewconfig)
+    rows='\n'.join(f'<span data-line="{i}">@Model.Length <b>@(Model.Length + {i})</b></span>' for i in range(20))
+    for name in ('First','Second'):
+        put(site/'Views'/(name+'.cshtml'),'@model System.String\n@{ ViewBag.Title = "'+name+'"; }\n'+rows)
+    forkbuild(site,out,'C')
+    dlls=list((out/'bin').glob('App_Web_*.dll'))
+    assert len(dlls)==1 and len(list((out/'bin').glob('*.compiled')))==2
+    assert b'__MvcSharedWrites\x00' in dlls[0].read_bytes(),'No shared method in two-view preflight'
+    print('Razor preflight passed for two separate test pages',flush=True)
+
 def emit(msg):
     print(msg,flush=True)
     with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
@@ -533,6 +548,8 @@ if not __debug__:
 if len(sys.argv)==1:
     setup_fork()
     generate()
+    if sharing:
+        smoke_shared()
     make_probe()
     put(root/'ready','generated')
     print('Inputs',count,'routes',2*count+cases*13+4,'views','MSBuild',msbuild,flush=True)

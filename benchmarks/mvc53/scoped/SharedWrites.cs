@@ -65,6 +65,8 @@ namespace MvcScope {
             CodeMemberMethod execute = null;
             foreach (CodeTypeMember member in type.Members) {
                 if (member is CodeConstructor || (member is CodeMemberProperty && member.Name == "ApplicationInstance")) continue;
+                var directive = member as CodeSnippetTypeMember;
+                if (directive != null && directive.Text == "#line hidden") continue;
                 if (member.Name != "Execute" || !(member is CodeMemberMethod) || execute != null) return;
                 execute = (CodeMemberMethod)member;
             }

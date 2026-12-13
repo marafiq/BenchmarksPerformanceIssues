@@ -9,13 +9,15 @@ if sys.argv[1:2]!=['--step']:
     parser.add_argument('--quick',action='store_true')
     parser.add_argument('--merge',action='store_true',help='Merge all ASP.NET output before creating the ZIP')
     parser.add_argument('--shared',action='store_true',help='Compare scoped builds with and without output sharing, both merged')
+    parser.add_argument('--net10',action='store_true',help='Compare the previous shared compiler against the .NET 10 source merge')
     args=parser.parse_args()
     if os.name!='nt' or sys.version_info<(3,11):
         parser.error('Use Python 3.11 or newer on Windows')
     dest=Path(tempfile.mkdtemp(prefix='mvc53-'))
     print('Results and packages',dest,flush=True)
     order='CA'
-    env=dict(os.environ,ORDER=order,MERGE_OUTPUT=str(int(args.merge or args.shared)),SHARED_WRITES=str(int(args.shared)),GROUPS_COUNT='2' if args.quick else '13',RUNNER_TEMP=str(dest),
+    env=dict(os.environ,ORDER=order,MERGE_OUTPUT=str(int(args.merge or args.shared or args.net10)),
+             SHARED_WRITES=str(int(args.shared or args.net10)),NET10_MERGE=str(int(args.net10)),GROUPS_COUNT='2' if args.quick else '13',RUNNER_TEMP=str(dest),
              GITHUB_STEP_SUMMARY=str(dest/'results.md'),GITHUB_OUTPUT=str(dest/'steps.txt'))
     for step in [[],*[[str(i)] for i in range(len(order))],['compare']]:
         subprocess.run([sys.executable,'-I',str(Path(__file__).resolve()),'--step',*step],env=env,check=True)
@@ -298,6 +300,7 @@ class Probe {
         Console.WriteLine("Type resolution ms " + watch.ElapsedMilliseconds);
         Console.WriteLine("Resolved " + n + " precompiled types");
         if (n != Int32.Parse(args[2])) return 1;
+        if (args.Length == 3) return 0;
         watch.Restart();
         int rendered = host.CompareAll(args[3],args[4]);
         Console.WriteLine("Render checks ms " + watch.ElapsedMilliseconds);
@@ -317,6 +320,12 @@ merging=os.environ.get('MERGE_OUTPUT','0')=='1'
 sharing=os.environ.get('SHARED_WRITES','0')=='1'
 assert not sharing or merging
 modes={'A':'scopes','C':'shared'} if sharing else {'A':'folders','C':'scopes'}
+rewrite=os.environ.get('NET10_MERGE','0')=='1'
+if rewrite:
+    import runpy
+    assert sharing and merging
+    modes={'A':'shared','C':'net10'}
+    direct=runpy.run_path(str(Path(__file__).resolve().parents[1]/'net10/driver.py'))
 if merging:
     import runpy
     merger=runpy.run_path(str(Path(__file__).with_name('merge_tools.py')))
@@ -330,10 +339,14 @@ def setup_fork():
     tool['compile_tools'](toolsdir,msbuild,exe.parent/'csc.exe',libs if sharing else None)
     if merging:
         merger['prepare'](toolsdir,msbuild)
+    if rewrite:
+        direct['setup'](toolsdir,libs)
 
 def forkbuild(app,out,label,negative=None):
     t=clock()
     mode=modes[label]
+    if mode=='net10':
+        return direct['invoke'](toolsdir,app,out,negative)
     compiler=toolsdir/mode/'bin/Release/MvcCleanCompiler.exe'
     r=subprocess.run([str(compiler),'-jobs','4','-nologo','-errorstack','-c','-v','/','-p',str(app),str(out)],
                      stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',timeout=900)
@@ -354,10 +367,23 @@ def smoke_shared():
     rows='\n'.join(f'<span data-line="{i}">@Model.Length <b>@(Model.Length + {i})</b></span>' for i in range(20))
     for name in ('First','Second'):
         put(site/'Views'/(name+'.cshtml'),'@model System.String\n@{ ViewBag.Title = "'+name+'"; }\n'+rows)
-    forkbuild(site,out,'C')
+    forkbuild(site,out,'A' if rewrite else 'C')
     dlls=list((out/'bin').glob('App_Web_*.dll'))
     assert len(dlls)==1 and len(list((out/'bin').glob('*.compiled')))==2
     assert b'__MvcSharedWrites\x00' in dlls[0].read_bytes(),'No shared method in two-view preflight'
+    if rewrite:
+        put(site/'Global.asax','<%@ Application Inherits="System.Web.HttpApplication" Language="C#" %>')
+        package=root/'check-net10.zip'
+        stats=direct['invoke'](toolsdir,site,package)
+        unpacked=root/'check-net10'
+        with zipfile.ZipFile(package) as z:
+            z.extractall(unpacked)
+        direct['check_archive'](package,site,unpacked,2,stats)
+        inputs=metadata(site)
+        expected={'/'+f.lower() for f in inputs if f.lower().endswith('.cshtml')}
+        merger['inspect_merged'](unpacked,expected,unpacked,inputs)
+        shutil.copy2(root/'ProbeHost.dll',unpacked/'bin/ProbeHost.dll')
+        subprocess.run([str(probe),str(unpacked),str(catalog(unpacked)),'2'],check=True,timeout=90)
     print('Razor preflight passed for two separate test pages',flush=True)
 
 def emit(msg):
@@ -414,6 +440,19 @@ def build(label):
     start = clock()
     app = restore_and_build(work)
     compiled = clock()
+    path = work/'release.zip'
+    if modes[label]=='net10':
+        stats=direct['invoke'](toolsdir,app,path)
+        emitted=clock()
+        direct['check_archive'](path,app,work,2*count+cases*13+4,stats)
+        checked=clock()
+        sha=digest(path)
+        packaged=clock()
+        report=dict(label=label,compiler=modes[label],release=compiled-start,combined=emitted-compiled,
+                    sourceMerge=stats,preMergeChecks=checked-emitted,hashSeconds=packaged-checked,
+                    toZIP=packaged-start,zipBytes=path.stat().st_size,sha256=sha)
+        print('RAW',json.dumps(report),flush=True)
+        return verify(work,app,path,report,1,start,packaged,label)
     out = work/'compiled'
     proc = [forkbuild(app,out,label)]
     precompiled = clock()
@@ -422,7 +461,7 @@ def build(label):
     if merging:
         manifest={'/'+f.relative_to(app).as_posix().lower() for f in app.rglob('*.cshtml')}
         assert len(manifest)==count*2+cases*13+4
-        cache={} if sharing and label=='C' else None
+        cache={} if modes[label]=='shared' else None
         before=check_build(out,manifest,work,cache)
         required=cases*(1+4*(controllers+2))+3 if modes[label]=='folders' else cases*5+1
         assert before==required,(before,required)
@@ -430,7 +469,6 @@ def build(label):
         merge_report=merger['run'](toolsdir,out,cache)
         del cache
     merged=clock() if merging else precompiled
-    path = work/'release.zip'
     with zipfile.ZipFile(path,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         for f in sorted(out.rglob('*')):
             if f.is_file():
@@ -441,6 +479,9 @@ def build(label):
     merge_seconds=merge_report['seconds'] if merging else 0.0
     report.update(merge=merge_seconds,preMergeChecks=merged-precompiled-merge_seconds,mergeTool=merge_report)
     print('RAW',json.dumps(report),flush=True)
+    return verify(work,app,path,report,before,start,packaged,label)
+
+def verify(work,app,path,report,before,start,packaged,label):
     extracted = work/'unpacked'
     with zipfile.ZipFile(path) as archive:
         archive.extractall(extracted)
@@ -469,6 +510,11 @@ def build(label):
     report.update(packageChecks=ready-packaged,render=end-ready,total=end-start)
     print('TIMED',json.dumps(report),flush=True)
     put(work/'report.json',json.dumps(report))
+    if rewrite:
+        combined=report['toZIP']-report['release']
+        emit(f"|{report['compiler']}|{report['release']:.3f}|{combined:.3f}|{report['toZIP']:.3f}|{report['packageChecks']:.3f}|{report['render']:.3f}|{report['total']:.3f}|")
+        timer(f"{label} through ZIP {report['toZIP']:.2f}s verified {report['total']:.2f}s")
+        return
     emit('|'+label+'|'+str(report['dlls'])+'|'+str(report.get('mergedDlls',report['dlls']))+'|'+ '|'.join(f'{report[k]:.3f}' for k in ['release','views','preMergeChecks','merge','zip','toZIP','packageChecks','render','total'])+'|')
     timer(f'{label} views {report["views"]:.2f}s merge {report["merge"]:.2f}s package {report["toZIP"]:.2f}s verified {report["total"]:.2f}s')
 
@@ -505,6 +551,8 @@ def negative_controls():
             forkbuild(src,root/('shared-bad-'+label),label,'MissingSharedMember')
     put(src/base/'Section09/Web.config','<configuration/>')
     forkbuild(src,root/'unsupported','C','Unsupported file or configuration boundary')
+    if rewrite:
+        forkbuild(src,root/'unsupported-shared','A','Unsupported file or configuration boundary')
     emit('\nExtra checks outside timing passed. Every compiler rejected an invalid model member. A missing partial mapping failed a fresh lookup. Grouping rejected a nested configuration.')
 
 def compare():
@@ -518,6 +566,27 @@ def compare():
         assert digest(a/'responses.txt')=='df998d686b56380be751e53d76783a98f897af84a3b1d9b13b9db27da74f1d17'
     results = [json.loads((d/'report.json').read_text()) for d in (a,c)]
     emit('\nMatched input hashes, static output, all virtual paths, CLR types, statuses, content types and HTML for '+str(count)+' registered routes. SHA-256 '+digest(a/'responses.txt')+'.')
+    if rewrite:
+        previous,candidate=results
+        assert previous['compiler']=='shared' and candidate['compiler']=='net10'
+        assert previous['dlls']==cases*5+1 and candidate['dlls']==1
+        assert previous['mergedDlls']==candidate['mergedDlls']==1
+        assert previous['mergeTool']['viewMappings']==candidate['sourceMerge']['views']==2*count+cases*13+4
+        assert candidate['sourceMerge']['groups']<count
+        scopes={}
+        for key in json.loads((a/'types.json').read_text()):
+            scopes.setdefault(key.split('/views/')[0],[]).append(key)
+        assert sorted(sorted(g) for g in scopes.values())==json.loads((a/'groups.json').read_text())
+        assert json.loads((c/'groups.json').read_text())==[sorted(json.loads((a/'types.json').read_text()))]
+        for folder in (a,c):
+            with zipfile.ZipFile(folder/'release.zip') as z:
+                keys=sorted(Path(k).name.lower() for k in z.namelist() if k.lower().endswith('.compiled'))
+                assert keys==json.loads((c/'archive-files.json').read_text()),'Mapping filename mismatch'
+        emit('\nBoth packages contain Global.asax and every view in one BenchmarkViews.dll. All mapping filenames matched.')
+        for key in ['toZIP','total']:
+            x,z=previous[key],candidate[key]
+            emit(f'\n{key} previous / .NET 10 {x/z:.3f}x. Difference {x-z:.3f}s. 100x target {x/100:.3f}s. Target met {z<=x/100}.')
+        return
     emit('\nPrecompiler view assembly counts '+str([r['dlls'] for r in results])+'.')
     if merging:
         assert results[0]['mergeTool']['toolHash']==results[1]['mergeTool']['toolHash']
@@ -548,11 +617,14 @@ if not __debug__:
 if len(sys.argv)==1:
     setup_fork()
     generate()
+    make_probe()
     if sharing:
         smoke_shared()
-    make_probe()
     put(root/'ready','generated')
     print('Inputs',count,'routes',2*count+cases*13+4,'views','MSBuild',msbuild,flush=True)
+    if rewrite:
+        emit(f'## Clean builds of {count} MVC routes\n\nBoth start with fresh staging and a Release MSBuild rebuild of the same .NET Framework 4.8 app. The previous compiler groups views, shares writes and uses the SDK merger. The .NET 10 tool combines generated C# for all Razor views and Global.asax in a single Roslyn compilation and streams the deployment ZIP. Both timers include all compiler work, mapping checks, compression and hashing. Verification includes extraction, static files, dependencies, all type lookups and every HTTP response. Setup, independent two-page preflight, intentional faults and comparisons between outputs are outside both timers.\n\n|Compiler|Stage and C#|Views, merge, checks and ZIP|Through ZIP|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|')
+        sys.exit(0)
     packaging='Both check the input mappings, run aspnet_merge -o BenchmarkViews, compress the complete merged output and hash the ZIP.' if merging else 'Both compress the complete unmerged output and hash the ZIP.'
     methods=('A uses four workers grouping views by configuration. C uses the same grouping and shares repeated Razor writes within each assembly, preparing additional mappings during the SDK merge.' if sharing else 'A uses the previous four-worker compiler with one batch per directory. C schedules complete Views configurations across four workers and groups their Razor inputs.')
     emit(f'## Clean builds of {count} MVC routes with {cases*4} Areas\n\n{methods} Both use the installed Framework C# compiler and identical concurrent checks on the same machine. Compiler tool build and package downloads happen before timing. All begin by copying the same source and local dependencies, rebuilding C# using MSBuild Release for .NET Framework 4.8 with no compiler server, and precompiling every Razor file. {packaging} All then extract it, check every mapping, add only the test host to the extracted copy, resolve every view through System.Web and render every route. The generator, test host compilation and initial NuGet downloads are outside the timers. No precompiled inputs or incremental steps. All durations in seconds.\n\n|Path|View DLLs before|Generated assembly count after merge or view DLLs if unmerged|Stage and C#|Views incl assembly|Check before merge|Merge|Compress and hash|To ZIP|Unpack and inspect|Resolve and render|Total|\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')

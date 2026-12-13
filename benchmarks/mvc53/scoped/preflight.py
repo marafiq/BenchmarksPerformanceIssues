@@ -5,6 +5,7 @@ from pathlib import Path
 here=Path(__file__).resolve().parent
 merging=False
 sharing=False
+rewrite=False
 merger=runpy.run_path(str(here/'merge_tools.py'))
 p=(here/'benchmark.py').read_text()
 original=(here.parent/'systemweb/benchmark.py').read_text()

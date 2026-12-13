@@ -1,0 +1,41 @@
+name: MVC 5.3 clean builds with .NET 10 source merge
+on:
+  push:
+    branches: ['benchmark/mvc53-x64-precompile']
+    paths: ['.github/workflows/mvc53-net10.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: cmd
+        working-directory: benchmarks/mvc53/scoped
+    env:
+      MERGE_OUTPUT: '1'
+      SHARED_WRITES: '1'
+      NET10_MERGE: '1'
+      GROUPS_COUNT: '13'
+      ORDER: 'CA'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: benchmarks/mvc53
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build both tools and resolve two test pages on System.Web
+        run: python -I benchmark.py --step
+      - name: .NET 10 source merge and full Framework verification
+        id: net10
+        run: python -I benchmark.py --step 0
+      - name: Previous SDK merge and full verification, previous ${{ steps.net10.outputs.timing }}
+        id: previous
+        run: python -I benchmark.py --step 1
+      - name: All responses, paths and negative controls, previous ${{ steps.previous.outputs.timing }}
+        run: python -I benchmark.py --step compare

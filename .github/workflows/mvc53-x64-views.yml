@@ -7,7 +7,13 @@ permissions: {}
 jobs:
   benchmark:
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 36
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [0, 30, 300]
+    env:
+      LAYOUT: ${{ matrix.layout }}
     steps:
       - name: Time fresh deployment compiles of generated MVC 5.3 views
         shell: python
@@ -25,7 +31,7 @@ jobs:
           root = Path(tempfile.mkdtemp(prefix='mvc53-'))
           libs = root / 'libs'
           libs.mkdir()
-          for package,version,tfm in [('microsoft.aspnet.mvc','5.3.0','net45'), ('microsoft.aspnet.webpages','3.3.0','net45'), ('microsoft.aspnet.razor','3.3.0','net45'), ('microsoft.web.infrastructure','2.0.0','net40')]:
+          for package,version,tfm in [('microsoft.aspnet.mvc','5.3.0','net45'), ('microsoft.aspnet.webpages','3.3.0','net45'), ('microsoft.aspnet.razor','3.3.0','net45'), ('microsoft.web.infrastructure','1.0.0','net40')]:
               url = f'https://api.nuget.org/v3-flatcontainer/{package}/{version}/{package}.{version}.nupkg'
               for attempt in range(3):
                   try:
@@ -69,7 +75,7 @@ jobs:
                   page = site / rel
                   page.parent.mkdir(exist_ok=True)
                   expected.add('/' + rel.lower())
-                  rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(112)]
+                  rows = [f'<div class="row" data-index="{j}"><label>Field {j}</label><span>@Model</span><span>@(Model.Length + {j})</span></div>' for j in range(72)]
                   page.write_text('@model System.String\n<h1>Page ' + str(i) + '</h1>\n' + '\n'.join(rows))
               return expected
 
@@ -81,7 +87,7 @@ jobs:
               flags = ['-fixednames'] if mode == 'fixed' else []
               args = [str(exe), '-nologo', '-c', *flags, '-v', '/', '-p', str(site), str(dest)]
               start = time.perf_counter()
-              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=210)
+              result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', timeout=480)
               seconds = time.perf_counter() - start
               if result.returncode:
                   print(result.stdout[:4000])
@@ -101,7 +107,9 @@ jobs:
               return mappings, seconds, len(assemblies)
 
           summary = []
-          for folders, count, modes, pairs in [(2,192,('default','larger'),3), (24,192,('default','larger'),3), (2,32,('fixed','default'),2)]:
+          layout = int(os.environ['LAYOUT'])
+          cases = [(2,32,('fixed','default'),2)] if layout == 0 else [(layout,3000,('default','larger'),3)]
+          for folders, count, modes, pairs in cases:
               site = root / f'views{count}-dirs{folders}'
               expected = generate(site, folders, count)
               first, _, _ = run(site, expected, 'warmup', 0)

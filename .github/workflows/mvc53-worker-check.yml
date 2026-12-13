@@ -410,6 +410,8 @@ jobs:
                       other.add(dll.lower())
                       continue
                   require(key not in table, "Duplicate virtual path.")
+                  if not (out / 'bin' / dll).is_file() or not dll.lower().startswith('app_web_'):
+                      print('LOOKUP',out.name,meta.name,a,'files',list(f.name for f in (out/'bin').glob('*.dll'))[:35],flush=True)
                   require(dll.lower().startswith('app_web_') and Path(dll).name == dll
                           and (out / 'bin' / dll).is_file(), "Expected unmerged view DLL.")
                   table[key] = (a['type'], meta.name, dll)
@@ -586,7 +588,7 @@ jobs:
           replacement = root/'changed.cshtml'
           replacement.write_bytes(edited.read_bytes().replace(b'Field 0',b'Field C'))
           item = PurePosixPath(file)
-          for mode in ['cold','prepared','invalid']:
+          for mode in ['prepared','invalid','cold']:
               work = root/mode
               if mode=='invalid':
                   replacement.write_text('@model System.String\n<p>@Model.ThisDoesNotExist</p>')

@@ -1,4 +1,4 @@
-name: Check the compiler source fork on a small clean site
+name: Stock and forked x64 compiler with 10573 views and full output checks
 on:
   push:
     branches: ['benchmark/mvc53-x64-precompile']
@@ -7,13 +7,13 @@ permissions: {}
 jobs:
   benchmark:
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 48
     strategy:
       fail-fast: false
       matrix:
-        order: ['AB']
+        order: ['AB','BA']
     env:
-      GROUPS_COUNT: '2'
+      GROUPS_COUNT: '13'
       ORDER: ${{ matrix.order }}
     steps:
       - name: Build the compiler fork, create fixture and external validator

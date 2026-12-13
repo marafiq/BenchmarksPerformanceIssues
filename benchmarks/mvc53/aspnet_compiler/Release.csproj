@@ -1,0 +1,29 @@
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <AssemblyName>MvcCleanCompiler</AssemblyName>
+    <RootNamespace>System.Web.Compilation</RootNamespace>
+    <OutputType>Exe</OutputType>
+    <Configuration>Release</Configuration>
+    <PlatformTarget>x64</PlatformTarget>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <Deterministic>true</Deterministic>
+    <OutputPath>bin\Release\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Configuration" />
+    <Reference Include="System.Xml" />
+    <Reference Include="System.Xml.Linq" />
+    <Reference Include="System.Web" />
+    <Compile Include="aspnet_compiler.cs" />
+    <Compile Include="ParallelBuild.cs" />
+    <Compile Include="DataAnnotationsResources.Designer.cs" />
+    <EmbeddedResource Include="CompilerResources.resx">
+      <LogicalName>System.Web.Compilation.CompilerResources.resources</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

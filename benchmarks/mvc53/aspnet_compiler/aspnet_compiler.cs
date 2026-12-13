@@ -8,7 +8,8 @@ namespace System.Web.Compilation {
     using System.Reflection;
     using System.Threading;
 
-    class Precompiler {
+    partial class Precompiler {
+        static int _jobs = 1;
 
         static ClientBuildManager _client;
         static string _sourcePhysicalDir;
@@ -46,7 +47,7 @@ namespace System.Web.Compilation {
             }
 
             if (!nologo) {
-                Console.WriteLine(String.Format(CultureInfo.CurrentCulture, CompilerResources.brand_text, ThisAssembly.InformationalVersion));
+                Console.WriteLine(String.Format(CultureInfo.CurrentCulture, CompilerResources.brand_text, "4.8 x64 clean-build experiment"));
                 Console.WriteLine(CompilerResources.header_text);
                 Console.WriteLine(CompilerResources.copyright);
                 Console.WriteLine();
@@ -71,6 +72,9 @@ namespace System.Web.Compilation {
                 parameter.StrongNameKeyFile = _keyFile;
                 parameter.StrongNameKeyContainer = _keyContainer;
                 parameter.ExcludedVirtualPaths.AddRange(_excludedVirtualPaths);
+
+                if (_jobs > 1)
+                    return ParallelBuild();
 
                 _client = new ClientBuildManager(_sourceVirtualDir, _sourcePhysicalDir,
                     _targetPhysicalDir, parameter);
@@ -138,6 +142,7 @@ namespace System.Web.Compilation {
             DisplaySwitchWithHelp("-f", CompilerResources.f_help);
             DisplaySwitchWithHelp("-d", CompilerResources.d_help);
             DisplaySwitchWithHelp("targetDir", CompilerResources.targetDir_help);
+            DisplaySwitchWithHelp("-jobs", "Clean MVC build workers. The default is one.");
             DisplaySwitchWithHelp("-c", CompilerResources.c_help);
             DisplaySwitchWithHelp("-x", CompilerResources.x_help);
             DisplaySwitchWithHelp("-keyfile", CompilerResources.keyfile_help);
@@ -294,6 +299,13 @@ namespace System.Web.Compilation {
 
                     case "d":
                         _precompilationFlags |= PrecompilationFlags.ForceDebug;
+                        break;
+
+                    case "jobs":
+                        if (!Int32.TryParse(GetNextArgument(args, ref i), out _jobs) || _jobs < 1 || _jobs > 16) {
+                            DumpError("1101", "Expected -jobs 1 through 16.");
+                            return false;
+                        }
                         break;
 
                     case "c":
